@@ -35,7 +35,7 @@ pub fn render_node(node: &RenderNode) -> AnyElement {
         }
         RenderNodeKind::Svg(path) => {
             let mut el = apply_style(div(), &node.style);
-            el = el.child(svg().path(path.clone()));
+            el = el.child(svg().path(path.to_string_lossy().into_owned()));
             el.into_any_element()
         }
     }
@@ -74,7 +74,7 @@ fn apply_style(mut el: Div, s: &ResolvedStyle) -> Div {
 
     if let Some(grow) = s.flex_grow {
         if grow > 0.0 {
-            el = el.flex_grow();
+            el = el.flex_grow(grow);
         }
     }
     if let Some(shrink) = s.flex_shrink {

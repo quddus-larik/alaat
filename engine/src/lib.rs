@@ -81,7 +81,7 @@ mod tests {
 
     #[test]
     fn kdl_parses_widget_tree() {
-        let src = r#"
+        let src = r##"
         widget background="#ffffff" border-radius="8px" padding="16px" {
             row gap="8px" {
                 text "{battery.percent}%" font-size="32px" color="#0a0a0a" {
@@ -89,7 +89,7 @@ mod tests {
                 }
             }
         }
-        "#;
+        "##;
         let nodes = kdl::parse_kdl(src).unwrap();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name, "widget");

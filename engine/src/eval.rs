@@ -190,46 +190,7 @@ fn resolve_node(
     }
 
     let mut children = Vec::new();
-    let mut i = 0;
-    while i < node.children.len() {
-        let child = &node.children[i];
-        match child.name.as_str() {
-            "when" => {
-                if let Some(expr) = child.args.first() {
-                    if data.eval_condition(expr) {
-                        for (k, v) in &child.props {
-                            let interpolated = data.interpolate(v);
-                            style.apply_property(k, &interpolated, is_root)?;
-                        }
-                    }
-                }
-            }
-            "if" => {
-                let cond_met = child
-                    .args
-                    .first()
-                    .map(|e| data.eval_condition(e))
-                    .unwrap_or(false);
-                if cond_met {
-                    for sub in &child.children {
-                        children.push(resolve_node(sub, widget, data, false)?);
-                    }
-                } else if let Some(next) = node.children.get(i + 1) {
-                    if next.name == "else" {
-                        for sub in &next.children {
-                            children.push(resolve_node(sub, widget, data, false)?);
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            "else" => {}
-            _ => {
-                children.push(resolve_node(child, widget, data, false)?);
-            }
-        }
-        i += 1;
-    }
+    resolve_children(&node.children, widget, data, is_root, &mut style, &mut children)?;
 
     let kind = match node.name.as_str() {
         "text" => {
@@ -254,4 +215,56 @@ fn resolve_node(
         style,
         children,
     })
+}
+
+fn resolve_children(
+    nodes: &[KdlNode],
+    widget: &WidgetPackage,
+    data: &DataContext,
+    is_root: bool,
+    style: &mut ResolvedStyle,
+    out: &mut Vec<RenderNode>,
+) -> Result<()> {
+    let mut i = 0;
+    while i < nodes.len() {
+        let child = &nodes[i];
+        match child.name.as_str() {
+            "when" => {
+                if let Some(expr) = child.args.first() {
+                    if data.eval_condition(expr) {
+                        for (k, v) in &child.props {
+                            let interpolated = data.interpolate(v);
+                            style.apply_property(k, &interpolated, is_root)?;
+                        }
+                    }
+                }
+            }
+            "if" => {
+                let cond_met = child
+                    .args
+                    .first()
+                    .map(|e| data.eval_condition(e))
+                    .unwrap_or(false);
+                if cond_met {
+                    resolve_children(&child.children, widget, data, false, style, out)?;
+                    if let Some(next) = nodes.get(i + 1) {
+                        if next.name == "else" {
+                            i += 1;
+                        }
+                    }
+                } else if let Some(next) = nodes.get(i + 1) {
+                    if next.name == "else" {
+                        resolve_children(&next.children, widget, data, false, style, out)?;
+                        i += 1;
+                    }
+                }
+            }
+            "else" => {}
+            _ => {
+                out.push(resolve_node(child, widget, data, false)?);
+            }
+        }
+        i += 1;
+    }
+    Ok(())
 }

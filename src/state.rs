@@ -32,6 +32,7 @@ pub enum SidebarTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WidgetKind {
     DigitalClock,
+    AnalogClock,
     Date,
     DayProgress,
     YearProgress,
@@ -44,6 +45,7 @@ impl WidgetKind {
     pub fn display_name(&self) -> &'static str {
         match self {
             WidgetKind::DigitalClock => "Digital Clock",
+            WidgetKind::AnalogClock => "Analog Watch",
             WidgetKind::Date => "Date",
             WidgetKind::DayProgress => "Day Progress",
             WidgetKind::YearProgress => "Year Progress",
@@ -56,6 +58,7 @@ impl WidgetKind {
     pub fn default_size(&self) -> (f32, f32) {
         match self {
             WidgetKind::DigitalClock => (460.0, 190.0),
+            WidgetKind::AnalogClock => (160.0, 160.0),
             WidgetKind::Date => (160.0, 160.0),
             WidgetKind::DayProgress => (160.0, 160.0),
             WidgetKind::YearProgress => (340.0, 340.0),
@@ -241,7 +244,7 @@ pub const WIDGET_FONTS: &[&str] = &[
 ];
 
 pub fn default_widget_font() -> String {
-    "Segoe UI".to_string()
+    "Geist".to_string()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -264,6 +267,7 @@ impl Default for PersistedState {
                 WidgetConfig::new_default_for_kind("day-progress-1", WidgetKind::DayProgress, false, 20, 200),
                 WidgetConfig::new_default_for_kind("year-progress-1", WidgetKind::YearProgress, false, 200, 200),
                 WidgetConfig::new_default_for_kind("week-strip-1", WidgetKind::WeekStrip, false, 380, 20),
+                WidgetConfig::new_default_for_kind("analog-clock-1", WidgetKind::AnalogClock, false, 560, 20),
                 WidgetConfig::new_default_for_kind("cal-split-1", WidgetKind::CalendarSplit, false, 380, 200),
             ],
             widgets_visible: true,
@@ -291,6 +295,7 @@ pub fn load_state() -> PersistedState {
             ("day-progress-1", WidgetKind::DayProgress, false, 20, 200),
             ("year-progress-1", WidgetKind::YearProgress, false, 200, 200),
             ("week-strip-1", WidgetKind::WeekStrip, false, 380, 20),
+            ("analog-clock-1", WidgetKind::AnalogClock, false, 560, 20),
             ("cal-split-1", WidgetKind::CalendarSplit, false, 380, 200),
         ];
         for (id, kind, enabled, x, y) in defaults {

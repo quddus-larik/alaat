@@ -158,8 +158,6 @@ const ICON_THEME_LIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" 
 
 const ICON_THEME_DARK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 9.5 A5.75 5.75 0 1 1 6.5 2.5 A5 5 0 0 0 13.5 9.5 Z"/></svg>"#;
 
-const ICON_CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(90 8 8)"><path d="M5.875 3.75 L10.125 8 L5.875 12.25"/></g></svg>"#;
-
 #[derive(Clone, Copy)]
 struct WidgetPack {
     id: &'static str,
@@ -169,35 +167,26 @@ struct WidgetPack {
     kinds: &'static [WidgetKind],
 }
 
-const PACKS: &[WidgetPack] = &[
-    WidgetPack {
-        id: "essential",
-        name: "Essential Pack",
-        author: "Alaat",
-        description: "Minimal digital clock and dark square date card.",
-        kinds: &[WidgetKind::DigitalClock, WidgetKind::Date],
-    },
-    WidgetPack {
-        id: "minimal-dots",
-        name: "Minimal Dots Pack",
-        author: "Alaat",
-        description: "Day & year dot matrices with live calendars.",
-        kinds: &[
-            WidgetKind::DayProgress,
-            WidgetKind::YearProgress,
-            WidgetKind::MonthCalendar,
-            WidgetKind::WeekStrip,
-            WidgetKind::CalendarSplit,
-        ],
-    },
-];
+const PACKS: &[WidgetPack] = &[WidgetPack {
+    id: "minima",
+    name: "Minima Pack",
+    author: "Alaat",
+    description: "Minimal clock, date, dot matrices, and live calendars.",
+    kinds: &[
+        WidgetKind::DigitalClock,
+        WidgetKind::AnalogClock,
+        WidgetKind::Date,
+        WidgetKind::DayProgress,
+        WidgetKind::YearProgress,
+        WidgetKind::MonthCalendar,
+        WidgetKind::WeekStrip,
+        WidgetKind::CalendarSplit,
+    ],
+}];
 
 pub struct ManagerView {
     hwnd_configured: bool,
     open_pack: Option<&'static str>,
-    installed_fonts: Vec<String>,
-    fonts_loaded: bool,
-    font_dropdown_open: bool,
 }
 
 impl ManagerView {
@@ -205,21 +194,7 @@ impl ManagerView {
         Self {
             hwnd_configured: false,
             open_pack: None,
-            installed_fonts: Vec::new(),
-            fonts_loaded: false,
-            font_dropdown_open: false,
         }
-    }
-
-    fn ensure_fonts_loaded(&mut self, cx: &Context<Self>) {
-        if self.fonts_loaded {
-            return;
-        }
-        let mut names = cx.text_system().all_font_names();
-        names.sort_by_key(|n| n.to_ascii_lowercase());
-        names.dedup();
-        self.installed_fonts = names;
-        self.fonts_loaded = true;
     }
 
     fn ensure_hwnd_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -347,131 +322,8 @@ impl ManagerView {
         widgets_visible: bool,
         in_use_count: usize,
         theme_mode: ThemeMode,
-        widget_font: String,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let combobox_open = self.font_dropdown_open;
-        let current_font_display = widget_font.clone();
-
-        let font_trigger = div()
-            .id("font-combobox-trigger")
-            .w_full()
-            .h(px(36.0))
-            .px(px(12.0))
-            .rounded(px(4.0))
-            .bg(rgb(t().bg_surface))
-            .border_1()
-            .border_color(if combobox_open {
-                rgb(t().text_tertiary)
-            } else {
-                rgb(t().border)
-            })
-            .flex()
-            .items_center()
-            .justify_between()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(t().bg_surface_hover)))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.font_dropdown_open = !this.font_dropdown_open;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .font_family(gpui::SharedString::from(current_font_display.clone()))
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(t().text_primary))
-                    .child(current_font_display),
-            )
-            .child(
-                svg()
-                    .data(ICON_CHEVRON_DOWN_SVG)
-                    .size(px(15.0))
-                    .text_color(rgb(t().text_tertiary)),
-            );
-
-        let mut font_buttons = div().w_full().flex().flex_col().gap(px(6.0)).child(font_trigger);
-
-        if combobox_open {
-            let mut font_list = div().flex().flex_col().gap(px(2.0));
-            for font_name in &self.installed_fonts {
-                let is_active = widget_font.eq_ignore_ascii_case(font_name);
-                let fname = font_name.clone();
-                let display_name = font_name.clone();
-                font_list = font_list.child(
-                    div()
-                        .id(gpui::SharedString::from(format!("font-{}", font_name)))
-                        .h(px(32.0))
-                        .px(px(10.0))
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .bg(if is_active {
-                            rgb(t().accent)
-                        } else {
-                            hsla(0.0, 0.0, 0.0, 0.0)
-                        })
-                        .cursor_pointer()
-                        .hover(|s| {
-                            s.bg(if is_active {
-                                rgb(t().accent_hover)
-                            } else {
-                                rgb(t().bg_surface_hover)
-                            })
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            {
-                                let state = cx.global_mut::<AppRuntimeState>();
-                                state.persisted.widget_font = fname.clone();
-                                state.save();
-                            }
-                            this.font_dropdown_open = false;
-                            Self::refresh_canvas(cx);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .font_family(gpui::SharedString::from(display_name.clone()))
-                                .text_size(px(13.0))
-                                .font_weight(if is_active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_active {
-                                    rgb(t().accent_fg)
-                                } else {
-                                    rgb(t().text_primary)
-                                })
-                                .child(display_name),
-                        )
-                        .when(is_active, |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(t().accent_fg))
-                                    .child("Active"),
-                            )
-                        }),
-                );
-            }
-
-            font_buttons = font_buttons.child(
-                div()
-                    .id("installed-fonts-scroll")
-                    .w_full()
-                    .h(px(240.0))
-                    .p(px(4.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(t().bg_preview_well))
-                    .border_1()
-                    .border_color(rgb(t().border))
-                    .overflow_y_scroll()
-                    .child(font_list),
-            );
-        }
         div()
             .flex()
             .flex_col()
@@ -571,42 +423,6 @@ impl ManagerView {
                                 }),
                             )),
                     ),
-            )
-            // Widget font family selector
-            .child(
-                div()
-                    .p(px(16.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(t().bg_card))
-                    .border_1()
-                    .border_color(rgb(t().border))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(t().text_primary))
-                                    .child("Widget Font"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(t().text_tertiary))
-                                    .child(format!(
-                                        "{} installed fonts · Current: {}",
-                                        self.installed_fonts.len(),
-                                        widget_font
-                                    )),
-                            ),
-                    )
-                    .child(font_buttons),
             )
             .child(
                 div()
@@ -719,6 +535,12 @@ impl ManagerView {
                         .text_color(rgb(t().text_primary))
                         .child(cfg.format_time()),
                 )
+                .into_any_element(),
+            WidgetKind::AnalogClock => div()
+                .size(px(54.0))
+                .rounded(px(4.0))
+                .bg(rgb(0xf4f4f5))
+                .child(crate::desktop_canvas::render_analog_clock_canvas())
                 .into_any_element(),
             WidgetKind::Date => div()
                 .size(px(54.0))
@@ -1365,7 +1187,7 @@ impl ManagerView {
                 .into_any_element();
         }
 
-        let mut list = div().flex().flex_col().gap(px(14.0)).child(
+        let list = div().flex().flex_col().gap(px(14.0)).child(
             div()
                 .pb(px(16.0))
                 .border_b_1()
@@ -1823,7 +1645,6 @@ fn chip_button(
 impl Render for ManagerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_hwnd_setup(window, cx);
-        self.ensure_fonts_loaded(cx);
         let theme_mode = cx.global::<AppRuntimeState>().persisted.theme_mode;
         let theme = match theme_mode {
             ThemeMode::System => ThemePalette::from_appearance(window.appearance()),
@@ -1832,7 +1653,7 @@ impl Render for ManagerView {
         };
         CURRENT_THEME.with(|c| c.set(theme));
 
-        let (active_tab, widgets_visible, widget_font, all_widgets, active_widgets) = {
+        let (active_tab, widgets_visible, all_widgets, active_widgets) = {
             let state = cx.global::<AppRuntimeState>();
             let all = state.persisted.widgets.clone();
             let active: Vec<WidgetConfig> = state
@@ -1845,7 +1666,6 @@ impl Render for ManagerView {
             (
                 state.active_tab,
                 state.persisted.widgets_visible,
-                state.persisted.widget_font.clone(),
                 all,
                 active,
             )
@@ -1861,7 +1681,7 @@ impl Render for ManagerView {
                 .render_owned_tab(active_widgets, widgets_visible, cx)
                 .into_any_element(),
             SidebarTab::Settings => self
-                .render_settings_tab(widgets_visible, in_use_count, theme_mode, widget_font, cx)
+                .render_settings_tab(widgets_visible, in_use_count, theme_mode, cx)
                 .into_any_element(),
         };
 

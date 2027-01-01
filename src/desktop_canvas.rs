@@ -4,25 +4,37 @@ use std::time::Duration;
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use gpui::{
     App, BorderStyle, Bounds, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Render, SharedString, Window, canvas, div, fill, hsla, outline,
-    point, prelude::*, px, rgb, size,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Render, SharedString, Window, canvas, div, fill,
+    hsla, outline, point, prelude::*, px, rgb, size, svg,
 };
 
 use crate::state::{
-    AppRuntimeState, EDGE_PADDING, GRID_STEP, SidebarTab, WIDGET_CORNER_RADIUS, WidgetConfig,
-    WidgetKind, snap_to_canvas_grid,
+    AppRuntimeState, EDGE_PADDING, GRID_STEP, WIDGET_CORNER_RADIUS, WidgetConfig, WidgetKind,
+    snap_to_canvas_grid,
 };
 use crate::win32;
 
 const DOT_SIZE: f32 = 3.5;
 
+// Crisp outline icons sourced from IconMCP (https://iconmcp.com)
+const ICON_MOVE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="1.75" x2="8" y2="14.25"/><line x1="1.75" y1="8" x2="14.25" y2="8"/><path d="M6 3.75 L8 1.75 L10 3.75"/><path d="M6 12.25 L8 14.25 L10 12.25"/><path d="M3.75 6 L1.75 8 L3.75 10"/><path d="M12.25 6 L14.25 8 L12.25 10"/></svg>"#;
+
+const ICON_CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="3.75" y1="3.75" x2="12.25" y2="12.25"/><line x1="12.25" y1="3.75" x2="3.75" y2="12.25"/></svg>"#;
+
+const ICON_CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.75 8.5 L6.25 12 L13.25 4.5"/></svg>"#;
+
 pub struct DesktopCanvasView {
     hwnd_configured: bool,
+    has_geist: bool,
     dragging_id: Option<String>,
     drag_start_mouse: (f32, f32),
     drag_start_pos: (f32, f32),
+    /// Snapshot of widget positions before entering Position Mode (for Discard).
+    saved_positions: Option<HashMap<String, (i32, i32)>>,
     /// Smoothly animated visual `(x, y)` coordinates per widget ID.
     visual_pos: HashMap<String, (f32, f32)>,
+    /// Smooth fade-in opacity (`0.0 -> 1.0`) per widget ID.
+    widget_opacity: HashMap<String, f32>,
     tick_key: String,
 }
 
@@ -32,12 +44,25 @@ impl DesktopCanvasView {
         for w in &cx.global::<AppRuntimeState>().persisted.widgets {
             initial_pos.insert(w.id.clone(), (w.x as f32, w.y as f32));
         }
+        // Query DirectWrite once instead of every render frame.
+        let has_geist = cx
+            .text_system()
+            .all_font_names()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case("Geist"));
 
-        // 60fps smooth layout animation when widgets move; 200ms idle when settled.
+        // Adaptive cadence: 16ms while animating (fade-in or move), 250ms if seconds shown, 500ms idle.
         cx.spawn(async move |this, cx| {
-            let mut animating = false;
+            let mut animating = true;
+            let mut needs_seconds = false;
             loop {
-                let interval = if animating { 16 } else { 80 };
+                let interval = if animating {
+                    16
+                } else if needs_seconds {
+                    250
+                } else {
+                    500
+                };
                 cx.background_executor()
                     .timer(Duration::from_millis(interval))
                     .await;
@@ -46,16 +71,43 @@ impl DesktopCanvasView {
                     .update(cx, |view, cx| {
                         let mut changed = false;
 
-                        // Smooth ease-out interpolation toward each widget's target (cfg.x, cfg.y).
-                        let targets: Vec<(String, f32, f32)> = cx
-                            .global::<AppRuntimeState>()
-                            .persisted
-                            .widgets
-                            .iter()
-                            .map(|w| (w.id.clone(), w.x as f32, w.y as f32))
-                            .collect();
+                        let (visible, show_secs, targets) = {
+                            let state = cx.global::<AppRuntimeState>();
+                            let vis = state.persisted.widgets_visible;
+                            let show_secs = vis
+                                && state.persisted.widgets.iter().any(|w| {
+                                    w.enabled
+                                        && ((w.kind == WidgetKind::DigitalClock && w.show_seconds)
+                                            || w.kind == WidgetKind::AnalogClock)
+                                });
+                            let targets: Vec<(String, bool, f32, f32)> = state
+                                .persisted
+                                .widgets
+                                .iter()
+                                .map(|w| (w.id.clone(), w.enabled, w.x as f32, w.y as f32))
+                                .collect();
+                            (vis, show_secs, targets)
+                        };
+                        needs_seconds = show_secs;
 
-                        for (id, tx, ty) in targets {
+                        // Smooth ease-out position interpolation + fade-in opacity (0 -> 1).
+                        for (id, enabled, tx, ty) in targets {
+                            if !visible || !enabled {
+                                view.widget_opacity.remove(&id);
+                                continue;
+                            }
+
+                            let op = view.widget_opacity.entry(id.clone()).or_insert(0.0);
+                            if *op < 0.995 {
+                                *op += (1.0 - *op) * 0.16;
+                                if *op >= 0.995 {
+                                    *op = 1.0;
+                                } else {
+                                    still_animating = true;
+                                }
+                                changed = true;
+                            }
+
                             let entry = view.visual_pos.entry(id).or_insert((tx, ty));
                             let dx = tx - entry.0;
                             let dy = ty - entry.1;
@@ -71,19 +123,32 @@ impl DesktopCanvasView {
                             }
                         }
 
-                        let now = Local::now();
-                        let key = format!(
-                            "{}-{}-{}-{}-{}-{}",
-                            now.year(),
-                            now.month(),
-                            now.day(),
-                            now.hour(),
-                            now.minute(),
-                            now.second()
-                        );
-                        if key != view.tick_key {
-                            view.tick_key = key;
-                            changed = true;
+                        if visible {
+                            let now = Local::now();
+                            let key = if show_secs {
+                                format!(
+                                    "{}-{}-{}-{}-{}-{}",
+                                    now.year(),
+                                    now.month(),
+                                    now.day(),
+                                    now.hour(),
+                                    now.minute(),
+                                    now.second()
+                                )
+                            } else {
+                                format!(
+                                    "{}-{}-{}-{}-{}",
+                                    now.year(),
+                                    now.month(),
+                                    now.day(),
+                                    now.hour(),
+                                    now.minute()
+                                )
+                            };
+                            if key != view.tick_key {
+                                view.tick_key = key;
+                                changed = true;
+                            }
                         }
 
                         if changed {
@@ -101,10 +166,13 @@ impl DesktopCanvasView {
 
         Self {
             hwnd_configured: false,
+            has_geist,
             dragging_id: None,
             drag_start_mouse: (0.0, 0.0),
             drag_start_pos: (0.0, 0.0),
+            saved_positions: None,
             visual_pos: initial_pos,
+            widget_opacity: HashMap::new(),
             tick_key: String::new(),
         }
     }
@@ -126,7 +194,7 @@ impl DesktopCanvasView {
                 state.canvas_size = (w_logical, h_logical);
                 state.canvas_scale = scale;
                 state.canvas_origin_phys = (wa.left, wa.top);
-                state.initial_top_active
+                false
             };
 
             window.resize(size(px(w_logical), px(h_logical)));
@@ -136,13 +204,23 @@ impl DesktopCanvasView {
     }
 
     fn enter_position_mode(&mut self, widget_id: String, window: &Window, cx: &mut Context<Self>) {
-        let hwnd = {
+        let (hwnd, snapshot) = {
             let state = cx.global_mut::<AppRuntimeState>();
+            let snap: HashMap<String, (i32, i32)> = state
+                .persisted
+                .widgets
+                .iter()
+                .map(|w| (w.id.clone(), (w.x, w.y)))
+                .collect();
             state.menu_widget_id = None;
             state.positioning_widget_id = Some(widget_id);
             state.is_click_through = false;
-            state.canvas_hwnd().or_else(|| win32::hwnd_from_window(window))
+            (
+                state.canvas_hwnd().or_else(|| win32::hwnd_from_window(window)),
+                snap,
+            )
         };
+        self.saved_positions = Some(snapshot);
         if let Some(hwnd) = hwnd {
             win32::set_click_through(hwnd, false);
             win32::set_canvas_zorder(hwnd, true);
@@ -150,8 +228,9 @@ impl DesktopCanvasView {
         cx.notify();
     }
 
-    fn exit_position_mode(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn save_position_mode(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.dragging_id = None;
+        self.saved_positions = None;
         let hwnd = {
             let state = cx.global_mut::<AppRuntimeState>();
             state.positioning_widget_id = None;
@@ -166,21 +245,45 @@ impl DesktopCanvasView {
         cx.notify();
     }
 
-    fn open_edit_panel(&mut self, cx: &mut Context<Self>) {
-        let (mgr_hwnd, mgr_handle) = {
+    fn discard_position_mode(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.dragging_id = None;
+        let snapshot = self.saved_positions.take();
+        let hwnd = {
             let state = cx.global_mut::<AppRuntimeState>();
+            if let Some(snap) = snapshot {
+                for w in &mut state.persisted.widgets {
+                    if let Some(&(ox, oy)) = snap.get(&w.id) {
+                        w.x = ox;
+                        w.y = oy;
+                    }
+                }
+            }
+            state.positioning_widget_id = None;
             state.menu_widget_id = None;
-            state.active_tab = SidebarTab::InUse;
-            (state.manager_hwnd(), state.manager_handle)
+            state.canvas_hwnd().or_else(|| win32::hwnd_from_window(window))
         };
-        if let Some(hwnd) = mgr_hwnd {
-            win32::show_manager_window(hwnd);
+        if let Some(hwnd) = hwnd {
+            win32::set_canvas_zorder(hwnd, false);
         }
-        if let Some(h) = mgr_handle {
-            let _ = h.update(cx, |_, window, _| {
-                window.refresh();
-            });
+        refresh_manager(cx);
+        cx.notify();
+    }
+
+    fn remove_widget(&mut self, widget_id: String, cx: &mut Context<Self>) {
+        {
+            let state = cx.global_mut::<AppRuntimeState>();
+            if let Some(w) = state.get_widget_mut(&widget_id) {
+                w.enabled = false;
+            }
+            if state.menu_widget_id.as_deref() == Some(widget_id.as_str()) {
+                state.menu_widget_id = None;
+            }
+            if state.positioning_widget_id.as_deref() == Some(widget_id.as_str()) {
+                state.positioning_widget_id = None;
+            }
+            state.save();
         }
+        refresh_manager(cx);
         cx.notify();
     }
 
@@ -230,30 +333,26 @@ impl DesktopCanvasView {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        let (is_positioning_this, start_pos) = {
+        let (is_edit_mode, start_pos) = {
             let state = cx.global::<AppRuntimeState>();
             let pos = state
                 .get_widget(&widget_id)
                 .map(|c| (c.x as f32, c.y as f32))
                 .unwrap_or((EDGE_PADDING, EDGE_PADDING));
-            (
-                state.positioning_widget_id.as_deref() == Some(widget_id.as_str()),
-                pos,
-            )
+            (state.positioning_widget_id.is_some(), pos)
         };
 
-        if is_positioning_this {
+        if is_edit_mode {
+            // In Position Mode, ANY widget can be dragged freely onto the grid.
             let mx: f32 = event.position.x.into();
             let my: f32 = event.position.y.into();
-            self.dragging_id = Some(widget_id);
+            self.dragging_id = Some(widget_id.clone());
             self.drag_start_mouse = (mx, my);
             self.drag_start_pos = start_pos;
+            cx.global_mut::<AppRuntimeState>().positioning_widget_id = Some(widget_id);
             cx.notify();
         } else {
             let state = cx.global_mut::<AppRuntimeState>();
-            if state.positioning_widget_id.is_some() {
-                return;
-            }
             if state.menu_widget_id.as_deref() == Some(widget_id.as_str()) {
                 state.menu_widget_id = None;
             } else {
@@ -296,6 +395,53 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     next.and_then(|d| d.pred_opt())
         .map(|d| d.day())
         .unwrap_or(30)
+}
+
+pub fn render_analog_clock_canvas() -> impl IntoElement {
+    let now = Local::now();
+    let secs = now.second() as f32;
+    let mins = now.minute() as f32 + secs / 60.0;
+    let hrs = (now.hour() % 12) as f32 + mins / 60.0;
+
+    // Angles in radians where 0 is 12 o'clock and increases clockwise.
+    let tau = std::f32::consts::TAU;
+    let hour_angle = (hrs / 12.0) * tau;
+    let min_angle = (mins / 60.0) * tau;
+    let sec_angle = (secs / 60.0) * tau;
+
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let cx_pt = ox + w * 0.5;
+            let cy_pt = oy + h * 0.5;
+            let r = w.min(h) * 0.5;
+            let scale = r / 80.0;
+            let ink = hsla(0.0, 0.0, 0.04, 1.0);
+
+            let draw_hand = |angle: f32, forward: f32, tail: f32, stroke_w: f32, window: &mut Window| {
+                let sin_a = angle.sin();
+                let cos_a = angle.cos();
+                let p0 = point(px(cx_pt - sin_a * tail), px(cy_pt + cos_a * tail));
+                let p1 = point(px(cx_pt + sin_a * forward), px(cy_pt - cos_a * forward));
+                let mut builder = PathBuilder::stroke(px(stroke_w.max(1.0)));
+                builder.move_to(p0);
+                builder.line_to(p1);
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, ink);
+                }
+            };
+
+            // Minimalist watch hands matching reference: thick hour, medium minute, hair-thin second.
+            draw_hand(hour_angle, r * 0.44, r * 0.14, 4.6 * scale, window);
+            draw_hand(min_angle, r * 0.68, r * 0.16, 2.5 * scale, window);
+            draw_hand(sec_angle, r * 0.78, r * 0.20, 1.15 * scale, window);
+        },
+    )
+    .size_full()
 }
 
 pub fn render_dot_matrix(cols: usize, rows: usize, progress: f32) -> impl IntoElement {
@@ -561,6 +707,12 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                 })
                 .into_any_element()
         }
+        WidgetKind::AnalogClock => div()
+            .size_full()
+            .rounded(px(WIDGET_CORNER_RADIUS))
+            .bg(rgb(0xffffff))
+            .child(render_analog_clock_canvas())
+            .into_any_element(),
         WidgetKind::Date => div()
             .size_full()
             .rounded(px(WIDGET_CORNER_RADIUS))
@@ -838,7 +990,6 @@ impl Render for DesktopCanvasView {
             canvas_size,
             menu_id,
             positioning_id,
-            widget_font,
             widgets,
         ) = {
             let state = cx.global::<AppRuntimeState>();
@@ -854,7 +1005,6 @@ impl Render for DesktopCanvasView {
                 state.canvas_size,
                 state.menu_widget_id.clone(),
                 state.positioning_widget_id.clone(),
-                state.persisted.widget_font.clone(),
                 active,
             )
         };
@@ -866,12 +1016,14 @@ impl Render for DesktopCanvasView {
             })
         });
 
+        let has_geist = self.has_geist;
+
         let mut root = div()
             .id("rainmeter-desktop-canvas")
             .relative()
             .w(px(canvas_size.0))
             .h(px(canvas_size.1))
-            .font_family(SharedString::from(widget_font))
+            .when(has_geist, |el| el.font_family("Geist"))
             .bg(hsla(0.0, 0.0, 0.0, 0.0))
             .on_mouse_move(cx.listener(Self::on_canvas_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_canvas_mouse_up))
@@ -908,14 +1060,14 @@ impl Render for DesktopCanvasView {
                 let wid = cfg.id.clone();
                 let wid_down = cfg.id.clone();
                 let wid_pos = cfg.id.clone();
+                let wid_close = cfg.id.clone();
+                let is_edit_mode = positioning_id.is_some();
                 let is_menu = menu_id.as_deref() == Some(wid.as_str());
-                let is_pos = positioning_id.as_deref() == Some(wid.as_str());
+                let is_pos = is_edit_mode;
                 let is_dragging = self.dragging_id.as_deref() == Some(wid.as_str());
 
                 let border = if is_pos {
                     hsla(0.58, 0.90, 0.68, 0.90)
-                } else if is_menu {
-                    hsla(0.0, 0.0, 0.0, 0.90)
                 } else {
                     hsla(0.0, 0.0, 0.0, 0.0)
                 };
@@ -925,6 +1077,7 @@ impl Render for DesktopCanvasView {
                     .get(&wid)
                     .copied()
                     .unwrap_or((cfg.x as f32, cfg.y as f32));
+                let opacity = self.widget_opacity.get(&wid).copied().unwrap_or(0.0);
 
                 root = root.child(
                     div()
@@ -934,6 +1087,7 @@ impl Render for DesktopCanvasView {
                         .top(px(vy))
                         .w(px(ww))
                         .h(px(wh))
+                        .opacity(opacity)
                         .rounded(px(WIDGET_CORNER_RADIUS))
                         .border_2()
                         .border_color(border)
@@ -954,124 +1108,157 @@ impl Render for DesktopCanvasView {
                             }),
                         )
                         .child(render_widget_body(&cfg))
-                        // Left-click Edit | Position pill menu (centered)
+                        // Overlapping corner controls shown when widget is clicked:
+                        // Top-left (-10px offset): Position icon
+                        // Top-right (-10px offset): Close/Remove icon
                         .when(is_menu && !is_pos, |el| {
                             el.child(
                                 div()
+                                    .id(SharedString::from(format!("pos-{}", wid)))
                                     .absolute()
-                                    .bottom(px(8.0))
-                                    .left_0()
-                                    .right_0()
+                                    .top(px(-10.0))
+                                    .left(px(-10.0))
+                                    .size(px(26.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x18181b))
+                                    .border_1()
+                                    .border_color(hsla(0.0, 0.0, 1.0, 0.22))
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(rgb(0x2563eb)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.enter_position_mode(wid_pos.clone(), window, cx);
+                                    }))
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .p(px(3.0))
-                                            .rounded(px(999.0))
-                                            .bg(hsla(0.0, 0.0, 0.05, 0.94))
-                                            .border_1()
-                                            .border_color(hsla(0.0, 0.0, 1.0, 0.16))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!("edit-{}", wid)))
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(hsla(0.0, 0.0, 1.0, 0.10))
-                                                    .hover(|st| st.bg(hsla(0.0, 0.0, 1.0, 0.18)))
-                                                    .cursor_pointer()
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(0xf8fafc))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.open_edit_panel(cx);
-                                                    }))
-                                                    .child("Edit"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!("pos-{}", wid)))
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(rgb(0x2563eb))
-                                                    .hover(|st| st.bg(rgb(0x3b82f6)))
-                                                    .cursor_pointer()
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(0xffffff))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.enter_position_mode(
-                                                                wid_pos.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child("Position"),
-                                            ),
+                                        svg()
+                                            .data(ICON_MOVE_SVG)
+                                            .size(px(13.0))
+                                            .text_color(rgb(0xffffff)),
                                     ),
                             )
-                        })
-                        // Position Mode Done pill (centered)
-                        .when(is_pos, |el| {
-                            el.child(
+                            .child(
                                 div()
+                                    .id(SharedString::from(format!("close-{}", wid)))
                                     .absolute()
-                                    .bottom(px(8.0))
-                                    .left_0()
-                                    .right_0()
+                                    .top(px(-10.0))
+                                    .right(px(-10.0))
+                                    .size(px(26.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x18181b))
+                                    .border_1()
+                                    .border_color(hsla(0.0, 0.0, 1.0, 0.22))
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(rgb(0xdc2626)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_widget(wid_close.clone(), cx);
+                                    }))
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .p(px(3.0))
-                                            .rounded(px(999.0))
-                                            .bg(hsla(0.0, 0.0, 0.05, 0.92))
-                                            .border_1()
-                                            .border_color(hsla(0.58, 0.9, 0.70, 0.45))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "done-{}",
-                                                        wid
-                                                    )))
-                                                    .px(px(12.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(rgb(0x2563eb))
-                                                    .hover(|st| st.bg(rgb(0x3b82f6)))
-                                                    .cursor_pointer()
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xffffff))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.exit_position_mode(window, cx);
-                                                        },
-                                                    ))
-                                                    .child("Done"),
-                                            ),
+                                        svg()
+                                            .data(ICON_CLOSE_SVG)
+                                            .size(px(13.0))
+                                            .text_color(rgb(0xffffff)),
                                     ),
                             )
                         }),
                 );
             }
+        }
+
+        // Bottom-center Save & Discard action bar while in Position Mode
+        if positioning_id.is_some() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(28.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .p(px(6.0))
+                            .rounded_full()
+                            .bg(hsla(0.0, 0.0, 0.09, 0.94))
+                            .border_1()
+                            .border_color(hsla(0.0, 0.0, 1.0, 0.14))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("canvas-pos-discard-btn")
+                                    .h(px(36.0))
+                                    .px(px(14.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x27272a))
+                                    .hover(|st| st.bg(rgb(0x3f3f46)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.discard_position_mode(window, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .data(ICON_CLOSE_SVG)
+                                            .size(px(14.0))
+                                            .text_color(rgb(0xfafafa)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xfafafa))
+                                            .child("Discard"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("canvas-pos-save-btn")
+                                    .h(px(36.0))
+                                    .px(px(16.0))
+                                    .rounded_full()
+                                    .bg(rgb(0xfafafa))
+                                    .hover(|st| st.bg(rgb(0xe4e4e7)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_position_mode(window, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .data(ICON_CHECK_SVG)
+                                            .size(px(14.0))
+                                            .text_color(rgb(0x09090b)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x09090b))
+                                            .child("Save"),
+                                    ),
+                            ),
+                    ),
+            );
         }
 
         root

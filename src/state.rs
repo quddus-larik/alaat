@@ -50,6 +50,7 @@ pub enum WidgetKind {
     MonthCalendar,
     WeekStrip,
     CalendarSplit,
+    Custom,
 }
 
 impl WidgetKind {
@@ -63,6 +64,7 @@ impl WidgetKind {
             WidgetKind::MonthCalendar => "Month Calendar",
             WidgetKind::WeekStrip => "Week Calendar",
             WidgetKind::CalendarSplit => "Calendar Split",
+            WidgetKind::Custom => "Custom Widget",
         }
     }
 
@@ -76,6 +78,7 @@ impl WidgetKind {
             WidgetKind::MonthCalendar => (160.0, 160.0),
             WidgetKind::WeekStrip => (340.0, 160.0),
             WidgetKind::CalendarSplit => (340.0, 160.0),
+            WidgetKind::Custom => (160.0, 160.0),
         }
     }
 }
@@ -103,9 +106,56 @@ pub struct WidgetConfig {
     pub text_opacity: f32,
     #[serde(default)]
     pub theme: WidgetTheme,
+    #[serde(default)]
+    pub custom_name: Option<String>,
+    #[serde(default)]
+    pub custom_theme_path: Option<String>,
+    #[serde(default)]
+    pub custom_widget_id: Option<String>,
+    #[serde(default)]
+    pub custom_width: Option<f32>,
+    #[serde(default)]
+    pub custom_height: Option<f32>,
 }
 
 impl WidgetConfig {
+    pub fn display_label(&self) -> String {
+        self.custom_name
+            .clone()
+            .unwrap_or_else(|| self.kind.display_name().to_string())
+    }
+
+    pub fn new_custom(
+        id: String,
+        name: String,
+        theme_path: String,
+        widget_id: String,
+        width: f32,
+        height: f32,
+        x: i32,
+        y: i32,
+        theme: WidgetTheme,
+    ) -> Self {
+        Self {
+            id,
+            kind: WidgetKind::Custom,
+            enabled: true,
+            x,
+            y,
+            font_size: DEFAULT_DATE_WIDGET_SIZE,
+            use_24h: false,
+            show_seconds: false,
+            show_date: true,
+            text_opacity: 1.0,
+            theme,
+            custom_name: Some(name),
+            custom_theme_path: Some(theme_path),
+            custom_widget_id: Some(widget_id),
+            custom_width: Some(width),
+            custom_height: Some(height),
+        }
+    }
+
     pub fn new_default_clock() -> Self {
         Self {
             id: "clock-1".to_string(),
@@ -119,6 +169,11 @@ impl WidgetConfig {
             show_date: true,
             text_opacity: 0.96,
             theme: WidgetTheme::Light,
+            custom_name: None,
+            custom_theme_path: None,
+            custom_widget_id: None,
+            custom_width: None,
+            custom_height: None,
         }
     }
 
@@ -135,6 +190,11 @@ impl WidgetConfig {
             show_date: true,
             text_opacity: 1.0,
             theme: WidgetTheme::Light,
+            custom_name: None,
+            custom_theme_path: None,
+            custom_widget_id: None,
+            custom_width: None,
+            custom_height: None,
         }
     }
 
@@ -173,6 +233,11 @@ impl WidgetConfig {
             show_date: true,
             text_opacity: 1.0,
             theme,
+            custom_name: None,
+            custom_theme_path: None,
+            custom_widget_id: None,
+            custom_width: None,
+            custom_height: None,
         }
     }
 
@@ -190,6 +255,10 @@ impl WidgetConfig {
                 let h = if self.show_date { 196.0 } else { 158.0 };
                 (w, h)
             }
+            WidgetKind::Custom => (
+                self.custom_width.unwrap_or(160.0),
+                self.custom_height.unwrap_or(160.0),
+            ),
             other => other.default_size(),
         }
     }

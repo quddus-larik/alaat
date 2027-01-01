@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::Path;
 
 use gpui::{
@@ -299,6 +298,81 @@ impl ManagerView {
             let _ = h.update(cx, |_, window, _| {
                 window.refresh();
             });
+        }
+    }
+
+    fn apply_imported_widget(
+        theme_id: &str,
+        theme_path: &str,
+        theme_variant: alaat_engine::ThemeVariant,
+        widget_id: &str,
+        widget_name: &str,
+        width: f32,
+        height: f32,
+        cx: &mut App,
+    ) {
+        let full_id = format!("custom:{}:{}", theme_id, widget_id);
+        let wtheme = match theme_variant {
+            alaat_engine::ThemeVariant::Light => WidgetTheme::Light,
+            alaat_engine::ThemeVariant::Dark => WidgetTheme::Dark,
+        };
+        {
+            let state = cx.global_mut::<AppRuntimeState>();
+            let (cw, ch) = state.canvas_size;
+            if let Some(existing) = state.persisted.widgets.iter_mut().find(|w| w.id == full_id) {
+                existing.enabled = true;
+                existing.custom_name = Some(widget_name.to_string());
+                existing.custom_theme_path = Some(theme_path.to_string());
+                existing.custom_widget_id = Some(widget_id.to_string());
+                existing.custom_width = Some(width);
+                existing.custom_height = Some(height);
+                existing.theme = wtheme;
+                let (sx, sy) =
+                    snap_to_canvas_grid(existing.x as f32, existing.y as f32, width, height, cw, ch);
+                existing.x = sx.round() as i32;
+                existing.y = sy.round() as i32;
+            } else {
+                let count = state
+                    .persisted
+                    .widgets
+                    .iter()
+                    .filter(|w| w.kind == WidgetKind::Custom)
+                    .count() as f32;
+                let (sx, sy) =
+                    snap_to_canvas_grid(20.0 + count * 180.0, 200.0, width, height, cw, ch);
+                state.persisted.widgets.push(WidgetConfig::new_custom(
+                    full_id,
+                    widget_name.to_string(),
+                    theme_path.to_string(),
+                    widget_id.to_string(),
+                    width,
+                    height,
+                    sx.round() as i32,
+                    sy.round() as i32,
+                    wtheme,
+                ));
+            }
+            state.persisted.widgets_visible = true;
+            state.save();
+        }
+        Self::refresh_canvas(cx);
+    }
+
+    fn apply_imported_pack(theme_path: &str, cx: &mut App) {
+        let Ok(pkg) = alaat_engine::load_theme(theme_path) else {
+            return;
+        };
+        for w in &pkg.widgets {
+            Self::apply_imported_widget(
+                &pkg.manifest.id,
+                theme_path,
+                pkg.manifest.variant,
+                &w.config.id,
+                &w.config.name,
+                w.config.size.width_px,
+                w.config.size.height_px,
+                cx,
+            );
         }
     }
 
@@ -1035,6 +1109,22 @@ impl ManagerView {
                         .child("M T W\n1 2 3\n4 5 6"),
                 )
                 .into_any_element(),
+            WidgetKind::Custom => div()
+                .size(px(54.0))
+                .rounded(px(4.0))
+                .bg(rgb(card_bg))
+                .border_1()
+                .border_color(hsla(0.0, 0.0, if is_dark { 1.0 } else { 0.0 }, 0.08))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .data(ICON_FOLDER_PLUS_SVG)
+                        .size(px(18.0))
+                        .text_color(rgb(fg_main)),
+                )
+                .into_any_element(),
         }
     }
 
@@ -1436,11 +1526,82 @@ impl ManagerView {
         cols: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let items = read_imported_widgets(Path::new(&theme.path));
+        let pkg = match alaat_engine::load_theme(&theme.path) {
+            Ok(p) => p,
+            Err(err) => {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(icon_action_button(
+                                "back-from-imported-pack-err",
+                                ICON_ARROW_LEFT_SVG,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_imported_pack = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(20.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(t().text_primary))
+                                    .child(theme.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(14.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(t().bg_card))
+                            .border_1()
+                            .border_color(gpui::Hsla::from(rgb(0xdc2626)))
+                            .text_size(px(13.0))
+                            .text_color(rgb(0xdc2626))
+                            .child(err.to_string()),
+                    );
+            }
+        };
+
+        let active_ids: std::collections::HashSet<String> = cx
+            .global::<AppRuntimeState>()
+            .persisted
+            .widgets
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| w.id.clone())
+            .collect();
+
+        let theme_id = pkg.manifest.id.clone();
+        let theme_path = theme.path.clone();
+        let theme_variant = pkg.manifest.variant;
+
         let mut grid = div().flex().flex_col().gap(px(16.0));
-        for chunk in items.chunks(cols.max(1)) {
+        for chunk in pkg.widgets.chunks(cols.max(1)) {
             let mut row = div().flex().items_stretch().gap(px(16.0));
-            for (name, size_label, dir_label) in chunk {
+            for wp in chunk {
+                let full_id = format!("custom:{}:{}", theme_id, wp.config.id);
+                let is_active = active_ids.contains(&full_id);
+                let size_label = format!(
+                    "{} × {} ({}×{} dots)",
+                    wp.config.size.width_px as i32,
+                    wp.config.size.height_px as i32,
+                    wp.config.size.width_dots,
+                    wp.config.size.height_dots
+                );
+                let t_id = theme_id.clone();
+                let t_path = theme_path.clone();
+                let w_id = wp.config.id.clone();
+                let w_name = wp.config.name.clone();
+                let w_w = wp.config.size.width_px;
+                let w_h = wp.config.size.height_px;
+                let full_id_remove = full_id.clone();
+
                 row = row.child(
                     div()
                         .flex_1()
@@ -1453,25 +1614,64 @@ impl ManagerView {
                         .border_color(rgb(t().border))
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
+                        .gap(px(12.0))
                         .child(
                             div()
-                                .text_size(px(16.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(t().text_primary))
-                                .child(name.clone()),
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(t().text_primary))
+                                        .child(wp.config.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(rgb(t().text_tertiary))
+                                        .child(size_label),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(rgb(t().text_tertiary))
-                                .child(format!("{}{}", size_label, dir_label)),
-                        ),
+                        .child(div().flex_1())
+                        .child(action_button(
+                            gpui::ElementId::Name(format!("toggle-custom-{}", full_id).into()),
+                            if is_active {
+                                "Remove"
+                            } else {
+                                "Add to Desktop"
+                            },
+                            !is_active,
+                            cx.listener(move |_, _, _, cx| {
+                                if is_active {
+                                    let state = cx.global_mut::<AppRuntimeState>();
+                                    if let Some(cfg) = state.get_widget_mut(&full_id_remove) {
+                                        cfg.enabled = false;
+                                    }
+                                    state.save();
+                                    Self::refresh_canvas(cx);
+                                } else {
+                                    Self::apply_imported_widget(
+                                        &t_id,
+                                        &t_path,
+                                        theme_variant,
+                                        &w_id,
+                                        &w_name,
+                                        w_w,
+                                        w_h,
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                            }),
+                        )),
                 );
             }
             grid = grid.child(row);
         }
 
+        let apply_all_path = theme.path.clone();
         div()
             .flex()
             .flex_col()
@@ -1508,7 +1708,7 @@ impl ManagerView {
                                             .text_size(px(22.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(t().text_primary))
-                                            .child(theme.name.clone()),
+                                            .child(pkg.manifest.name),
                                     )
                                     .child(
                                         div()
@@ -1516,11 +1716,22 @@ impl ManagerView {
                                             .text_color(rgb(t().text_tertiary))
                                             .child(format!(
                                                 "By {} · {} widgets · {}",
-                                                theme.author, theme.widget_count, theme.path
+                                                pkg.manifest.author,
+                                                pkg.widgets.len(),
+                                                theme.path
                                             )),
                                     ),
                             ),
-                    ),
+                    )
+                    .child(action_button(
+                        "apply-all-imported-pack",
+                        "Apply All",
+                        true,
+                        cx.listener(move |_, _, _, cx| {
+                            Self::apply_imported_pack(&apply_all_path, cx);
+                            cx.notify();
+                        }),
+                    )),
             )
             .child(grid)
     }
@@ -1588,7 +1799,7 @@ impl ManagerView {
                                         .line_height(px(21.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(t().text_primary))
-                                        .child(cfg.kind.display_name()),
+                                        .child(cfg.display_label()),
                                 )
                                 .child(
                                     div()
@@ -1877,7 +2088,7 @@ impl ManagerView {
                                         .line_height(px(21.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(t().text_primary))
-                                        .child(cfg.kind.display_name()),
+                                        .child(cfg.display_label()),
                                 )
                                 .child(
                                     div()
@@ -2244,121 +2455,15 @@ fn chip_button(
         .child(label.into())
 }
 
-fn read_imported_widgets(theme_path: &Path) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(theme_path) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let cfg_path = p.join("config.ini");
-        if !p.is_dir() || !cfg_path.is_file() || !p.join("layout.kdl").is_file() {
-            continue;
-        }
-        let folder_name = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("widget")
-            .to_string();
-        let text = fs::read_to_string(&cfg_path).unwrap_or_default();
-        let mut name = folder_name;
-        let mut size = "unknown size".to_string();
-        let mut direction = String::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') || trimmed.starts_with(';') || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().trim_matches('"').to_string();
-                match key.as_str() {
-                    "name" => name = val,
-                    "size" => size = val,
-                    "direction" => direction = format!(" · {}", val),
-                    _ => {}
-                }
-            }
-        }
-        out.push((name, size, direction));
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
-}
-
 fn validate_theme_folder(path: &Path) -> Result<ImportedThemeInfo, String> {
-    if !path.is_dir() {
-        return Err("Drop a theme folder, not a single file.".to_string());
-    }
-
-    let manifest_path = path.join("theme.ini");
-    if !manifest_path.is_file() {
-        return Err(format!(
-            "'{}' is missing theme.ini.",
-            path.display()
-        ));
-    }
-
-    let manifest_text = fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("Failed to read theme.ini: {}", e))?;
-
-    let mut section = String::new();
-    let mut id = None;
-    let mut name = None;
-    let mut author = None;
-    let mut description = String::new();
-
-    for line in manifest_text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = sec.trim().to_ascii_lowercase();
-            continue;
-        }
-        if section == "theme" {
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().trim_matches('"').to_string();
-                match key.as_str() {
-                    "id" => id = Some(val),
-                    "name" => name = Some(val),
-                    "author" => author = Some(val),
-                    "description" => description = val,
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let id = id.ok_or_else(|| "theme.ini is missing [theme] id.".to_string())?;
-    let name = name.unwrap_or_else(|| id.clone());
-    let author = author.unwrap_or_else(|| "Unknown".to_string());
-
-    let entries = fs::read_dir(path).map_err(|e| format!("Failed to read theme folder: {}", e))?;
-    let mut widget_count = 0usize;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() && p.join("config.ini").is_file() && p.join("layout.kdl").is_file() {
-            widget_count += 1;
-        }
-    }
-
-    if widget_count == 0 {
-        return Err(
-            "Theme folder needs at least one widget subfolder with config.ini and layout.kdl."
-                .to_string(),
-        );
-    }
-
+    let pkg = alaat_engine::load_theme(path).map_err(|e| e.to_string())?;
     Ok(ImportedThemeInfo {
-        id,
-        name,
-        author,
-        description,
+        id: pkg.manifest.id,
+        name: pkg.manifest.name,
+        author: pkg.manifest.author,
+        description: pkg.manifest.description,
         path: path.display().to_string(),
-        widget_count,
+        widget_count: pkg.widgets.len(),
     })
 }
 

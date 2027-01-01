@@ -96,10 +96,22 @@ dependencies = [
 name = "alaat"
 version = "0.1.0"
 dependencies = [
+ "alaat-engine",
  "chrono",
  "gpui",
  "gpui_platform",
  "raw-window-handle",
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "alaat-engine"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "gpui",
  "serde",
  "serde_json",
  "windows 0.62.2",

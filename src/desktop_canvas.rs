@@ -36,6 +36,8 @@ pub struct DesktopCanvasView {
     /// Smooth fade-in opacity (`0.0 -> 1.0`) per widget ID.
     widget_opacity: HashMap<String, f32>,
     tick_key: String,
+    data_runtime: alaat_engine::DataRuntime,
+    theme_cache: HashMap<String, alaat_engine::ThemePackage>,
 }
 
 impl DesktopCanvasView {
@@ -78,7 +80,8 @@ impl DesktopCanvasView {
                                 && state.persisted.widgets.iter().any(|w| {
                                     w.enabled
                                         && ((w.kind == WidgetKind::DigitalClock && w.show_seconds)
-                                            || w.kind == WidgetKind::AnalogClock)
+                                            || w.kind == WidgetKind::AnalogClock
+                                            || w.kind == WidgetKind::Custom)
                                 });
                             let targets: Vec<(String, bool, f32, f32)> = state
                                 .persisted
@@ -187,6 +190,8 @@ impl DesktopCanvasView {
             visual_pos: initial_pos,
             widget_opacity: HashMap::new(),
             tick_key: String::new(),
+            data_runtime: alaat_engine::DataRuntime::new(),
+            theme_cache: HashMap::new(),
         }
     }
 
@@ -705,6 +710,76 @@ fn render_week_strip_body(theme: WidgetTheme) -> impl IntoElement {
         .child(days_row)
 }
 
+impl DesktopCanvasView {
+    fn render_custom_or_builtin(&mut self, cfg: &WidgetConfig) -> gpui::AnyElement {
+        if cfg.kind != WidgetKind::Custom {
+            return render_widget_body(cfg).into_any_element();
+        }
+
+        let (Some(theme_path), Some(widget_id)) = (
+            cfg.custom_theme_path.as_deref(),
+            cfg.custom_widget_id.as_deref(),
+        ) else {
+            return render_custom_error(cfg, "Missing theme path or widget id");
+        };
+
+        if !self.theme_cache.contains_key(theme_path) {
+            match alaat_engine::load_theme(theme_path) {
+                Ok(pkg) => {
+                    self.theme_cache.insert(theme_path.to_string(), pkg);
+                }
+                Err(err) => {
+                    return render_custom_error(cfg, &err.to_string());
+                }
+            }
+        }
+
+        let Some(theme_pkg) = self.theme_cache.get(theme_path) else {
+            return render_custom_error(cfg, "Theme not loaded");
+        };
+
+        let Some(widget_pkg) = theme_pkg.widgets.iter().find(|w| w.config.id == widget_id) else {
+            return render_custom_error(cfg, "Widget not found in theme folder");
+        };
+
+        let data = self.data_runtime.collect(&widget_pkg.config, None);
+        match alaat_engine::resolve_widget(theme_pkg, widget_pkg, &data) {
+            Ok(resolved) => alaat_engine::gpui_renderer::render_widget(&resolved),
+            Err(err) => render_custom_error(cfg, &err.to_string()),
+        }
+    }
+}
+
+fn render_custom_error(cfg: &WidgetConfig, message: &str) -> gpui::AnyElement {
+    let (w, h) = cfg.logical_size();
+    div()
+        .w(px(w))
+        .h(px(h))
+        .p(px(12.0))
+        .rounded(px(WIDGET_CORNER_RADIUS))
+        .bg(rgb(0x18181b))
+        .border_1()
+        .border_color(rgb(0xdc2626))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xfca5a5))
+                .child(cfg.display_label()),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(0xe4e4e7))
+                .child(message.to_string()),
+        )
+        .into_any_element()
+}
+
 fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
     let theme = cfg.theme;
     let dark = theme == WidgetTheme::Dark;
@@ -968,6 +1043,7 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                 .child(div().w(px(136.0)).child(render_mini_month_grid(false, theme)))
                 .into_any_element()
         }
+        WidgetKind::Custom => div().into_any_element(),
     }
 }
 
@@ -1180,7 +1256,7 @@ impl Render for DesktopCanvasView {
                                 this.on_widget_mouse_down(wid_down.clone(), event, cx);
                             }),
                         )
-                        .child(render_widget_body(&cfg))
+                        .child(self.render_custom_or_builtin(&cfg))
                         // Top-left Position icon shown when widget is clicked (outside Position Mode).
                         .when(is_menu && !is_pos, |el| {
                             el.child(

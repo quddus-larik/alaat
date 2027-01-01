@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+alaat-engine = { path = "engine", features = ["gpui", "winapi"] }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 chrono = "0.4"

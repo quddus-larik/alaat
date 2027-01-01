@@ -1,10 +1,14 @@
+use std::fs;
+use std::path::Path;
+
 use gpui::{
-    App, Context, FontWeight, Render, Window, WindowAppearance, div, hsla, prelude::*, px, rgb, svg,
+    App, Context, ExternalPaths, FontWeight, Render, Window, WindowAppearance, div, hsla,
+    prelude::*, px, rgb, svg,
 };
 
 use crate::state::{
-    AppRuntimeState, SidebarTab, ThemeMode, WidgetConfig, WidgetKind, WidgetTheme, clamp_to_canvas,
-    snap_to_canvas_grid,
+    AppRuntimeState, ImportedThemeInfo, SidebarTab, ThemeMode, WidgetConfig, WidgetKind,
+    WidgetTheme, clamp_to_canvas, snap_to_canvas_grid,
 };
 use crate::win32;
 
@@ -158,6 +162,10 @@ const ICON_THEME_LIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" 
 
 const ICON_THEME_DARK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 9.5 A5.75 5.75 0 1 1 6.5 2.5 A5 5 0 0 0 13.5 9.5 Z"/></svg>"#;
 
+const ICON_PLUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="2.75" x2="8" y2="13.25"/><line x1="2.75" y1="8" x2="13.25" y2="8"/></svg>"#;
+
+const ICON_FOLDER_PLUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 12.75 L4.25 12.75 C3.145 12.75 2.25 11.855 2.25 10.75 L2.25 5.25 C2.25 4.145 3.145 3.25 4.25 3.25 L5.33 3.25 C5.914 3.25 6.469 3.505 6.849 3.948 L7.151 4.302 C7.531 4.745 8.086 5 8.67 5 L12.5 5 C13.19 5 13.75 5.56 13.75 6.25 L13.75 7.5"/><line x1="11.75" y1="9.75" x2="11.75" y2="13.75"/><line x1="9.75" y1="11.75" x2="13.75" y2="11.75"/></svg>"#;
+
 #[derive(Clone, Copy)]
 struct WidgetPack {
     id: &'static str,
@@ -208,6 +216,8 @@ const PACKS: &[WidgetPack] = &[
 pub struct ManagerView {
     hwnd_configured: bool,
     open_pack: Option<&'static str>,
+    open_imported_pack: Option<String>,
+    import_status: Option<(bool, String)>,
 }
 
 impl ManagerView {
@@ -215,7 +225,56 @@ impl ManagerView {
         Self {
             hwnd_configured: false,
             open_pack: None,
+            open_imported_pack: None,
+            import_status: None,
         }
+    }
+
+    fn handle_dropped_paths(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        let mut added = 0usize;
+        let mut last_error: Option<String> = None;
+
+        for path in paths.paths() {
+            match validate_theme_folder(path) {
+                Ok(info) => {
+                    let state = cx.global_mut::<AppRuntimeState>();
+                    if let Some(existing) = state
+                        .persisted
+                        .imported_themes
+                        .iter_mut()
+                        .find(|t| t.path == info.path)
+                    {
+                        *existing = info;
+                    } else {
+                        state.persisted.imported_themes.push(info);
+                    }
+                    state.save();
+                    added += 1;
+                }
+                Err(err) => {
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        if added > 0 && last_error.is_none() {
+            self.import_status = Some((
+                true,
+                if added == 1 {
+                    "Theme folder added successfully.".to_string()
+                } else {
+                    format!("{} theme folders added successfully.", added)
+                },
+            ));
+            self.open_pack = None;
+            self.open_imported_pack = None;
+            cx.global_mut::<AppRuntimeState>().active_tab = SidebarTab::Widgets;
+        } else if let Some(err) = last_error {
+            self.import_status = Some((false, err));
+            cx.global_mut::<AppRuntimeState>().active_tab = SidebarTab::Import;
+        }
+
+        cx.notify();
     }
 
     fn ensure_hwnd_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -307,6 +366,7 @@ impl ManagerView {
                 active_tab == SidebarTab::Widgets,
                 cx.listener(|this, _, _, cx| {
                     this.open_pack = None;
+                    this.open_imported_pack = None;
                     cx.global_mut::<AppRuntimeState>().active_tab = SidebarTab::Widgets;
                     cx.notify();
                 }),
@@ -325,6 +385,30 @@ impl ManagerView {
                     cx.notify();
                 }),
             ))
+            .child(
+                div()
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(hsla(0.0, 0.0, 0.0, 0.0))
+                    .drag_over::<ExternalPaths>(|style, _, _, _| {
+                        style
+                            .bg(t().active_bg())
+                            .border_color(gpui::Hsla::from(rgb(t().accent)))
+                    })
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.handle_dropped_paths(paths, cx);
+                    }))
+                    .child(sidebar_icon_btn(
+                        "tab-import",
+                        ICON_PLUS_SVG,
+                        None,
+                        active_tab == SidebarTab::Import,
+                        cx.listener(|_, _, _, cx| {
+                            cx.global_mut::<AppRuntimeState>().active_tab = SidebarTab::Import;
+                            cx.notify();
+                        }),
+                    )),
+            )
             .child(div().flex_1())
             .child(sidebar_icon_btn(
                 "tab-settings",
@@ -336,6 +420,197 @@ impl ManagerView {
                     cx.notify();
                 }),
             ))
+    }
+
+    fn render_import_tab(
+        &self,
+        imported_themes: Vec<ImportedThemeInfo>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let status = self.import_status.clone();
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .child(
+                div()
+                    .pb(px(16.0))
+                    .border_b_1()
+                    .border_color(rgb(t().separator))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(24.0))
+                            .line_height(px(28.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(t().text_primary))
+                            .child("Import Theme"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(rgb(t().text_tertiary))
+                            .child("Drag a theme folder containing theme.ini and widget folders here."),
+                    ),
+            )
+            .child(
+                div()
+                    .id("theme-drop-zone")
+                    .w_full()
+                    .min_h(px(190.0))
+                    .p(px(28.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(t().bg_card))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(rgb(t().border))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .drag_over::<ExternalPaths>(|style, _, _, _| {
+                        style
+                            .bg(rgb(t().bg_surface))
+                            .border_color(gpui::Hsla::from(rgb(t().accent)))
+                    })
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.handle_dropped_paths(paths, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(44.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(t().bg_surface))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .data(ICON_FOLDER_PLUS_SVG)
+                                    .size(px(20.0))
+                                    .text_color(rgb(t().text_primary)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t().text_primary))
+                            .child("Drop theme folder here"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(t().text_tertiary))
+                            .child("Required: theme.ini and at least one widget folder (config.ini + layout.kdl)"),
+                    ),
+            );
+
+        if let Some((ok, msg)) = status {
+            root = root.child(
+                div()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(t().bg_card))
+                    .border_1()
+                    .border_color(if ok {
+                        gpui::Hsla::from(rgb(0x16a34a))
+                    } else {
+                        gpui::Hsla::from(rgb(0xdc2626))
+                    })
+                    .text_size(px(12.5))
+                    .text_color(if ok {
+                        rgb(0x16a34a)
+                    } else {
+                        rgb(0xdc2626)
+                    })
+                    .child(msg),
+            );
+        }
+
+        if !imported_themes.is_empty() {
+            let mut list = div().flex().flex_col().gap(px(10.0)).child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t().text_eyebrow))
+                    .child("Imported Theme Folders"),
+            );
+
+            for theme in imported_themes {
+                let theme_path = theme.path.clone();
+                let count_label = if theme.widget_count == 1 {
+                    "1 widget".to_string()
+                } else {
+                    format!("{} widgets", theme.widget_count)
+                };
+                list = list.child(
+                    div()
+                        .p(px(14.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(t().bg_card))
+                        .border_1()
+                        .border_color(rgb(t().border))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(t().text_primary))
+                                                .child(theme.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(rgb(t().text_tertiary))
+                                                .child(format!("by {} · {}", theme.author, count_label)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(t().text_tertiary))
+                                        .child(theme.path),
+                                ),
+                        )
+                        .child(action_button(
+                            gpui::ElementId::Name(format!("remove-theme-{}", theme.id).into()),
+                            "Remove",
+                            false,
+                            cx.listener(move |_, _, _, cx| {
+                                let state = cx.global_mut::<AppRuntimeState>();
+                                state
+                                    .persisted
+                                    .imported_themes
+                                    .retain(|t| t.path != theme_path);
+                                state.save();
+                                cx.notify();
+                            }),
+                        )),
+                );
+            }
+            root = root.child(list);
+        }
+
+        root
     }
 
     fn render_settings_tab(
@@ -766,12 +1041,13 @@ impl ManagerView {
     fn render_store_tab(
         &self,
         all_widgets: Vec<WidgetConfig>,
+        imported_themes: Vec<ImportedThemeInfo>,
         widgets_visible: bool,
         in_use_count: usize,
         cols: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // If a pack is opened, show all individual widgets inside that pack.
+        // If a built-in pack is opened, show all individual widgets inside that pack.
         if let Some(pack_id) = self.open_pack {
             if let Some(pack) = PACKS.iter().find(|p| p.id == pack_id) {
                 return self
@@ -780,7 +1056,17 @@ impl ManagerView {
             }
         }
 
-        let mut grid_row = div().flex().items_stretch().gap(px(16.0));
+        // If an imported theme pack is opened, show its widget subfolders.
+        if let Some(ref imported_path) = self.open_imported_pack {
+            if let Some(theme) = imported_themes.iter().find(|t| &t.path == imported_path) {
+                return self
+                    .render_imported_pack_detail(theme, cols, cx)
+                    .into_any_element();
+            }
+        }
+
+        let total_packs = PACKS.len() + imported_themes.len();
+        let mut grid_row = div().flex().flex_wrap().items_stretch().gap(px(16.0));
 
         for pack in PACKS {
             let pack_widgets: Vec<&WidgetConfig> = all_widgets
@@ -921,6 +1207,171 @@ impl ManagerView {
             );
         }
 
+        for theme in &imported_themes {
+            let theme_path_open = theme.path.clone();
+            let theme_path_remove = theme.path.clone();
+            let author_initial = theme.author.chars().next().unwrap_or('T').to_string();
+            let desc = if theme.description.trim().is_empty() {
+                "Imported theme folder.".to_string()
+            } else {
+                theme.description.clone()
+            };
+            let count_label = if theme.widget_count == 1 {
+                "1 widget · Imported".to_string()
+            } else {
+                format!("{} widgets · Imported", theme.widget_count)
+            };
+
+            let preview_box = div()
+                .w_full()
+                .h(px(120.0))
+                .px(px(14.0))
+                .rounded(px(4.0))
+                .bg(rgb(t().bg_preview_well))
+                .border_1()
+                .border_color(hsla(0.0, 0.0, 1.0, 0.06))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .size(px(40.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(t().bg_surface))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .data(ICON_FOLDER_PLUS_SVG)
+                                .size(px(18.0))
+                                .text_color(rgb(t().text_primary)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(t().text_tertiary))
+                        .child("INI + KDL Theme Pack"),
+                );
+
+            grid_row = grid_row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .max_w(px(380.0))
+                    .p(px(16.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(t().bg_card))
+                    .border_1()
+                    .border_color(hsla(0.0, 0.0, 1.0, 0.08))
+                    .hover(|s| s.border_color(t().card_hover_border()))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(preview_box)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(17.5))
+                                    .line_height(px(21.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t().text_primary))
+                                    .child(theme.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(t().text_tertiary))
+                                    .child(count_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(17.0))
+                                    .text_color(rgb(t().text_eyebrow))
+                                    .child(desc),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .size(px(20.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(t().bg_surface_hover))
+                                    .border_1()
+                                    .border_color(hsla(0.0, 0.0, 1.0, 0.10))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(t().text_primary))
+                                    .child(author_initial),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(t().text_tertiary))
+                                    .child(format!("By {}", theme.author)),
+                            ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div().flex_1().child(action_button(
+                                    gpui::ElementId::Name(
+                                        format!("open-imported-{}", theme.id).into(),
+                                    ),
+                                    "Open",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.open_imported_pack = Some(theme_path_open.clone());
+                                        cx.notify();
+                                    }),
+                                )),
+                            )
+                            .child(
+                                div().flex_1().child(action_button(
+                                    gpui::ElementId::Name(
+                                        format!("remove-store-{}", theme.id).into(),
+                                    ),
+                                    "Remove",
+                                    false,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let state = cx.global_mut::<AppRuntimeState>();
+                                        state
+                                            .persisted
+                                            .imported_themes
+                                            .retain(|t| t.path != theme_path_remove);
+                                        state.save();
+                                        if this.open_imported_pack.as_deref()
+                                            == Some(theme_path_remove.as_str())
+                                        {
+                                            this.open_imported_pack = None;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )),
+                            ),
+                    ),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
@@ -952,8 +1403,7 @@ impl ManagerView {
                                     .text_color(rgb(t().text_tertiary))
                                     .child(format!(
                                         "{} packs · {} widgets active on desktop.",
-                                        PACKS.len(),
-                                        in_use_count
+                                        total_packs, in_use_count
                                     )),
                             ),
                     )
@@ -978,6 +1428,101 @@ impl ManagerView {
             )
             .child(grid_row)
             .into_any_element()
+    }
+
+    fn render_imported_pack_detail(
+        &self,
+        theme: &ImportedThemeInfo,
+        cols: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let items = read_imported_widgets(Path::new(&theme.path));
+        let mut grid = div().flex().flex_col().gap(px(16.0));
+        for chunk in items.chunks(cols.max(1)) {
+            let mut row = div().flex().items_stretch().gap(px(16.0));
+            for (name, size_label, dir_label) in chunk {
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .max_w(px(380.0))
+                        .p(px(16.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(t().bg_card))
+                        .border_1()
+                        .border_color(rgb(t().border))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t().text_primary))
+                                .child(name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(rgb(t().text_tertiary))
+                                .child(format!("{}{}", size_label, dir_label)),
+                        ),
+                );
+            }
+            grid = grid.child(row);
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .child(
+                div()
+                    .pb(px(16.0))
+                    .border_b_1()
+                    .border_color(rgb(t().separator))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(icon_action_button(
+                                "back-from-imported-pack",
+                                ICON_ARROW_LEFT_SVG,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_imported_pack = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(22.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(t().text_primary))
+                                            .child(theme.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(rgb(t().text_tertiary))
+                                            .child(format!(
+                                                "By {} · {} widgets · {}",
+                                                theme.author, theme.widget_count, theme.path
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(grid)
     }
 
     fn render_pack_detail(
@@ -1699,6 +2244,124 @@ fn chip_button(
         .child(label.into())
 }
 
+fn read_imported_widgets(theme_path: &Path) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(theme_path) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let cfg_path = p.join("config.ini");
+        if !p.is_dir() || !cfg_path.is_file() || !p.join("layout.kdl").is_file() {
+            continue;
+        }
+        let folder_name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("widget")
+            .to_string();
+        let text = fs::read_to_string(&cfg_path).unwrap_or_default();
+        let mut name = folder_name;
+        let mut size = "unknown size".to_string();
+        let mut direction = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') || trimmed.starts_with(';') || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().trim_matches('"').to_string();
+                match key.as_str() {
+                    "name" => name = val,
+                    "size" => size = val,
+                    "direction" => direction = format!(" · {}", val),
+                    _ => {}
+                }
+            }
+        }
+        out.push((name, size, direction));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn validate_theme_folder(path: &Path) -> Result<ImportedThemeInfo, String> {
+    if !path.is_dir() {
+        return Err("Drop a theme folder, not a single file.".to_string());
+    }
+
+    let manifest_path = path.join("theme.ini");
+    if !manifest_path.is_file() {
+        return Err(format!(
+            "'{}' is missing theme.ini.",
+            path.display()
+        ));
+    }
+
+    let manifest_text = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Failed to read theme.ini: {}", e))?;
+
+    let mut section = String::new();
+    let mut id = None;
+    let mut name = None;
+    let mut author = None;
+    let mut description = String::new();
+
+    for line in manifest_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = sec.trim().to_ascii_lowercase();
+            continue;
+        }
+        if section == "theme" {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().trim_matches('"').to_string();
+                match key.as_str() {
+                    "id" => id = Some(val),
+                    "name" => name = Some(val),
+                    "author" => author = Some(val),
+                    "description" => description = val,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let id = id.ok_or_else(|| "theme.ini is missing [theme] id.".to_string())?;
+    let name = name.unwrap_or_else(|| id.clone());
+    let author = author.unwrap_or_else(|| "Unknown".to_string());
+
+    let entries = fs::read_dir(path).map_err(|e| format!("Failed to read theme folder: {}", e))?;
+    let mut widget_count = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() && p.join("config.ini").is_file() && p.join("layout.kdl").is_file() {
+            widget_count += 1;
+        }
+    }
+
+    if widget_count == 0 {
+        return Err(
+            "Theme folder needs at least one widget subfolder with config.ini and layout.kdl."
+                .to_string(),
+        );
+    }
+
+    Ok(ImportedThemeInfo {
+        id,
+        name,
+        author,
+        description,
+        path: path.display().to_string(),
+        widget_count,
+    })
+}
+
 impl Render for ManagerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_hwnd_setup(window, cx);
@@ -1710,7 +2373,7 @@ impl Render for ManagerView {
         };
         CURRENT_THEME.with(|c| c.set(theme));
 
-        let (active_tab, widgets_visible, all_widgets, active_widgets) = {
+        let (active_tab, widgets_visible, all_widgets, active_widgets, imported_themes) = {
             let state = cx.global::<AppRuntimeState>();
             let all = state.persisted.widgets.clone();
             let active: Vec<WidgetConfig> = state
@@ -1720,11 +2383,13 @@ impl Render for ManagerView {
                 .filter(|w| w.enabled)
                 .cloned()
                 .collect();
+            let imported = state.persisted.imported_themes.clone();
             (
                 state.active_tab,
                 state.persisted.widgets_visible,
                 all,
                 active,
+                imported,
             )
         };
 
@@ -1734,10 +2399,20 @@ impl Render for ManagerView {
 
         let body = match active_tab {
             SidebarTab::Widgets => self
-                .render_store_tab(all_widgets, widgets_visible, in_use_count, cols, cx)
+                .render_store_tab(
+                    all_widgets,
+                    imported_themes,
+                    widgets_visible,
+                    in_use_count,
+                    cols,
+                    cx,
+                )
                 .into_any_element(),
             SidebarTab::InUse => self
                 .render_owned_tab(active_widgets, widgets_visible, cols, cx)
+                .into_any_element(),
+            SidebarTab::Import => self
+                .render_import_tab(imported_themes, cx)
                 .into_any_element(),
             SidebarTab::Settings => self
                 .render_settings_tab(widgets_visible, in_use_count, theme_mode, cx)

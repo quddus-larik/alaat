@@ -26,7 +26,18 @@ pub const DEFAULT_DATE_WIDGET_SIZE: f32 = 160.0;
 pub enum SidebarTab {
     Widgets,
     InUse,
+    Import,
     Settings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedThemeInfo {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub description: String,
+    pub path: String,
+    pub widget_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +289,8 @@ pub struct PersistedState {
     pub theme_mode: ThemeMode,
     #[serde(default = "default_widget_font")]
     pub widget_font: String,
+    #[serde(default)]
+    pub imported_themes: Vec<ImportedThemeInfo>,
 }
 
 impl Default for PersistedState {
@@ -305,6 +318,7 @@ impl Default for PersistedState {
             widgets_visible: true,
             theme_mode: ThemeMode::System,
             widget_font: default_widget_font(),
+            imported_themes: Vec::new(),
         }
     }
 }

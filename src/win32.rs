@@ -1,15 +1,25 @@
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, HWND_BOTTOM,
-    HWND_TOP, HWND_TOPMOST, IsIconic, IsWindowVisible, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    CallWindowProcW, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT,
+    GWLP_WNDPROC, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, HWND_BOTTOM, HWND_TOP,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, MA_NOACTIVATE, RegisterWindowMessageW,
+    SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, WINDOWPOS, WM_MOUSEACTIVATE,
+    WM_WINDOWPOSCHANGING, WNDPROC, WS_BORDER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
+use windows::core::w;
+
+static PREV_CANVAS_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static CANVAS_POSITIONING: AtomicBool = AtomicBool::new(false);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 /// Extracts the Win32 HWND from a GPUI Window.
 pub fn hwnd_from_window(window: &Window) -> Option<HWND> {
@@ -60,6 +70,97 @@ pub fn get_foreground_hwnd() -> Option<HWND> {
     }
 }
 
+/// Finds the desktop window hosting `SHELLDLL_DefView` (`Progman` or a `WorkerW`).
+unsafe fn find_desktop_window() -> Option<HWND> {
+    unsafe {
+        if let Ok(progman) = FindWindowW(w!("Progman"), None)
+            && !progman.0.is_null()
+            && FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None).is_ok()
+        {
+            return Some(progman);
+        }
+
+        let mut worker = HWND::default();
+        loop {
+            match FindWindowExW(None, Some(worker), w!("WorkerW"), None) {
+                Ok(next) if !next.0.is_null() => {
+                    worker = next;
+                    if FindWindowExW(Some(worker), None, w!("SHELLDLL_DefView"), None).is_ok() {
+                        return Some(worker);
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// Pins the desktop canvas window behind all apps, owned by the desktop shell (`SHELLDLL_DefView`),
+/// and excludes it from Aero Peek.
+unsafe fn pin_to_desktop(hwnd: HWND) {
+    unsafe {
+        if let Some(desktop) = find_desktop_window() {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, desktop.0 as isize);
+        }
+
+        let exclude: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_EXCLUDED_FROM_PEEK,
+            &exclude as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Subclass window procedure for the desktop canvas HWND:
+/// - `WM_WINDOWPOSCHANGING`: forces `HWND_BOTTOM` whenever not in Position Mode
+/// - `WM_MOUSEACTIVATE`: returns `MA_NOACTIVATE` so clicks never steal focus
+/// - `TaskbarCreated`: re-pins to the desktop automatically after `explorer.exe` restarts
+unsafe extern "system" fn desktop_canvas_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+        if tb_msg != 0 && msg == tb_msg {
+            pin_to_desktop(hwnd);
+            return LRESULT(0);
+        }
+
+        match msg {
+            WM_WINDOWPOSCHANGING if !CANVAS_POSITIONING.load(Ordering::Relaxed) => {
+                let pos = &mut *(lparam.0 as *mut WINDOWPOS);
+                pos.hwndInsertAfter = HWND_BOTTOM;
+            }
+            WM_MOUSEACTIVATE => {
+                return LRESULT(MA_NOACTIVATE as isize);
+            }
+            _ => {}
+        }
+
+        let prev_ptr = PREV_CANVAS_WNDPROC.load(Ordering::Relaxed);
+        if prev_ptr != 0 {
+            let prev: WNDPROC = std::mem::transmute(prev_ptr);
+            CallWindowProcW(prev, hwnd, msg, wparam, lparam)
+        } else {
+            LRESULT(0)
+        }
+    }
+}
+
 /// Removes all native Win32 frame/caption/close-button chrome from a window.
 pub fn strip_window_chrome(hwnd: HWND) {
     unsafe {
@@ -85,10 +186,11 @@ pub fn strip_window_chrome(hwnd: HWND) {
 }
 
 /// Configures the single Rainmeter-style desktop canvas window:
-/// - Strips all native window chrome
+/// - Strips native chrome
 /// - No taskbar / Alt-Tab entry (`WS_EX_TOOLWINDOW`)
 /// - Never steals focus (`WS_EX_NOACTIVATE`)
-/// - Leaves window unowned (`GWLP_HWNDPARENT = 0`) so **Win + D** toggles apps open/closed properly
+/// - Pinned to desktop (`Progman`/`WorkerW` + `DWMWA_EXCLUDED_FROM_PEEK`)
+/// - Subclassed to enforce `HWND_BOTTOM`, `MA_NOACTIVATE`, and `TaskbarCreated` re-pin
 pub fn setup_desktop_canvas_window(hwnd: HWND) {
     strip_window_chrome(hwnd);
     unsafe {
@@ -99,15 +201,15 @@ pub fn setup_desktop_canvas_window(hwnd: HWND) {
             | (WS_EX_LAYERED.0 as isize);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
 
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_BOTTOM),
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        let tb_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Relaxed);
+
+        if PREV_CANVAS_WNDPROC.load(Ordering::Relaxed) == 0 {
+            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, desktop_canvas_wnd_proc as *const () as isize);
+            PREV_CANVAS_WNDPROC.store(prev, Ordering::Relaxed);
+        }
+
+        pin_to_desktop(hwnd);
     }
 }
 
@@ -115,6 +217,7 @@ pub fn setup_desktop_canvas_window(hwnd: HWND) {
 pub fn place_desktop_canvas(hwnd: HWND, work_area: RECT, on_top: bool) {
     let w = (work_area.right - work_area.left).max(100);
     let h = (work_area.bottom - work_area.top).max(100);
+    CANVAS_POSITIONING.store(on_top, Ordering::Relaxed);
     let insert_after = if on_top { HWND_TOPMOST } else { HWND_BOTTOM };
     unsafe {
         let _ = SetWindowPos(
@@ -149,9 +252,9 @@ pub fn set_click_through(hwnd: HWND, click_through: bool) {
     }
 }
 
-/// Re-shows the desktop canvas if Windows hid/minimized it (e.g. after pressing Win+D),
-/// without stealing focus or breaking the second Win+D restore of other apps.
+/// Re-shows the desktop canvas if Windows hid/minimized it (e.g. after pressing Win+D).
 pub fn ensure_canvas_visible(hwnd: HWND, on_top: bool) {
+    CANVAS_POSITIONING.store(on_top, Ordering::Relaxed);
     unsafe {
         if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
             let insert_after = if on_top { HWND_TOPMOST } else { HWND_BOTTOM };
@@ -169,8 +272,9 @@ pub fn ensure_canvas_visible(hwnd: HWND, on_top: bool) {
     }
 }
 
-/// Brings the canvas temporarily to `HWND_TOPMOST` (initial launch or Position Mode).
+/// Brings the canvas temporarily to `HWND_TOPMOST` (Position Mode) or pins it to `HWND_BOTTOM`.
 pub fn set_canvas_zorder(hwnd: HWND, on_top: bool) {
+    CANVAS_POSITIONING.store(on_top, Ordering::Relaxed);
     let insert_after = if on_top { HWND_TOPMOST } else { HWND_BOTTOM };
     unsafe {
         let _ = SetWindowPos(

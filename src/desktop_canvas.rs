@@ -29,8 +29,8 @@ pub struct DesktopCanvasView {
     dragging_id: Option<String>,
     drag_start_mouse: (f32, f32),
     drag_start_pos: (f32, f32),
-    /// Snapshot of widget positions before entering Position Mode (for Discard).
-    saved_positions: Option<HashMap<String, (i32, i32)>>,
+    /// Snapshot of widget `(x, y, enabled)` before entering Position Mode (for Discard).
+    saved_positions: Option<HashMap<String, (i32, i32, bool)>>,
     /// Smoothly animated visual `(x, y)` coordinates per widget ID.
     visual_pos: HashMap<String, (f32, f32)>,
     /// Smooth fade-in opacity (`0.0 -> 1.0`) per widget ID.
@@ -219,11 +219,11 @@ impl DesktopCanvasView {
     fn enter_position_mode(&mut self, widget_id: String, window: &Window, cx: &mut Context<Self>) {
         let (hwnd, snapshot) = {
             let state = cx.global_mut::<AppRuntimeState>();
-            let snap: HashMap<String, (i32, i32)> = state
+            let snap: HashMap<String, (i32, i32, bool)> = state
                 .persisted
                 .widgets
                 .iter()
-                .map(|w| (w.id.clone(), (w.x, w.y)))
+                .map(|w| (w.id.clone(), (w.x, w.y, w.enabled)))
                 .collect();
             state.menu_widget_id = None;
             state.positioning_widget_id = Some(widget_id);
@@ -265,9 +265,10 @@ impl DesktopCanvasView {
             let state = cx.global_mut::<AppRuntimeState>();
             if let Some(snap) = snapshot {
                 for w in &mut state.persisted.widgets {
-                    if let Some(&(ox, oy)) = snap.get(&w.id) {
+                    if let Some(&(ox, oy, was_enabled)) = snap.get(&w.id) {
                         w.x = ox;
                         w.y = oy;
+                        w.enabled = was_enabled;
                     }
                 }
             }
@@ -305,7 +306,10 @@ impl DesktopCanvasView {
                     drop_hwnd = state.canvas_hwnd();
                 }
             }
-            state.save();
+            // Only persist immediately outside Position Mode; in Position Mode, Save commits changes.
+            if state.positioning_widget_id.is_none() {
+                state.save();
+            }
             drop_hwnd
         };
         if let Some(hwnd) = exit_pos_hwnd {

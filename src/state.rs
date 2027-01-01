@@ -26,6 +26,7 @@ pub const DEFAULT_DATE_WIDGET_SIZE: f32 = 160.0;
 pub enum SidebarTab {
     Widgets,
     InUse,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,10 +221,37 @@ pub fn snap_to_canvas_grid(
     (gx.clamp(min_x, max_x), gy.clamp(min_y, max_y))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Default fallback list of widget font families.
+#[allow(dead_code)]
+pub const WIDGET_FONTS: &[&str] = &[
+    "Segoe UI",
+    "Bahnschrift",
+    "Cascadia Mono",
+    "Consolas",
+    "Georgia",
+    "Trebuchet MS",
+];
+
+pub fn default_widget_font() -> String {
+    "Segoe UI".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedState {
     pub widgets: Vec<WidgetConfig>,
     pub widgets_visible: bool,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    #[serde(default = "default_widget_font")]
+    pub widget_font: String,
 }
 
 impl Default for PersistedState {
@@ -239,6 +267,8 @@ impl Default for PersistedState {
                 WidgetConfig::new_default_for_kind("cal-split-1", WidgetKind::CalendarSplit, false, 380, 200),
             ],
             widgets_visible: true,
+            theme_mode: ThemeMode::System,
+            widget_font: default_widget_font(),
         }
     }
 }

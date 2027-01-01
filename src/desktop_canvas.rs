@@ -838,6 +838,7 @@ impl Render for DesktopCanvasView {
             canvas_size,
             menu_id,
             positioning_id,
+            widget_font,
             widgets,
         ) = {
             let state = cx.global::<AppRuntimeState>();
@@ -853,6 +854,7 @@ impl Render for DesktopCanvasView {
                 state.canvas_size,
                 state.menu_widget_id.clone(),
                 state.positioning_widget_id.clone(),
+                state.persisted.widget_font.clone(),
                 active,
             )
         };
@@ -869,6 +871,7 @@ impl Render for DesktopCanvasView {
             .relative()
             .w(px(canvas_size.0))
             .h(px(canvas_size.1))
+            .font_family(SharedString::from(widget_font))
             .bg(hsla(0.0, 0.0, 0.0, 0.0))
             .on_mouse_move(cx.listener(Self::on_canvas_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_canvas_mouse_up))

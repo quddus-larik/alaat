@@ -1,0 +1,15 @@
+widget background="#ffffff" border-radius="8px" padding="16px" flex-direction="column" justify-content="space-between" {
+    row align-items="center" justify-content="space-between" {
+        text "Battery" font-size="14px" color="{theme.muted}"
+        if "battery.charging == true" {
+            text "Charging" font-size="12px" font-weight="600" color="#16a34a"
+        } else {
+            if "battery.percent <= 20" {
+                text "Low" font-size="12px" font-weight="600" color="#dc2626"
+            }
+        }
+    }
+    text "{battery.percent}%" font-size="44px" font-weight="700" color="{theme.accent}" {
+        when "battery.percent <= 20" color="#dc2626"
+    }
+}

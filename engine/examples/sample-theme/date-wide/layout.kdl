@@ -1,0 +1,7 @@
+widget background="#ffffff" border-radius="8px" padding="20px" flex-direction="row" align-items="center" justify-content="space-between" {
+    column gap="4px" {
+        text "{time.month_name}" font-size="14px" color="{theme.muted}"
+        text "{time.day_name}" font-size="22px" font-weight="600" color="{theme.accent}"
+    }
+    text "{time.day}" font-size="72px" font-weight="700" color="{theme.accent}"
+}

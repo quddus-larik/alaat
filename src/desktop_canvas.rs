@@ -4,26 +4,40 @@ use std::time::Duration;
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use gpui::{
     App, BorderStyle, Bounds, Context, CursorStyle, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Render, SharedString, Window, canvas, div, fill, hsla, outline,
-    point, prelude::*, px, rgb, size,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Render, SharedString, Window, canvas, div, fill,
+    hsla, outline, point, prelude::*, px, rgb, size, svg,
 };
 
 use crate::state::{
-    AppRuntimeState, EDGE_PADDING, GRID_STEP, SidebarTab, WIDGET_CORNER_RADIUS, WidgetConfig,
-    WidgetKind, snap_to_canvas_grid,
+    AppRuntimeState, EDGE_PADDING, GRID_STEP, WIDGET_CORNER_RADIUS, WidgetConfig, WidgetKind,
+    WidgetTheme, snap_to_canvas_grid,
 };
 use crate::win32;
 
 const DOT_SIZE: f32 = 3.5;
 
+// Crisp outline icons sourced from IconMCP (https://iconmcp.com)
+const ICON_MOVE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="1.75" x2="8" y2="14.25"/><line x1="1.75" y1="8" x2="14.25" y2="8"/><path d="M6 3.75 L8 1.75 L10 3.75"/><path d="M6 12.25 L8 14.25 L10 12.25"/><path d="M3.75 6 L1.75 8 L3.75 10"/><path d="M12.25 6 L14.25 8 L12.25 10"/></svg>"#;
+
+const ICON_CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="3.75" y1="3.75" x2="12.25" y2="12.25"/><line x1="12.25" y1="3.75" x2="3.75" y2="12.25"/></svg>"#;
+
+const ICON_CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.75 8.5 L6.25 12 L13.25 4.5"/></svg>"#;
+
 pub struct DesktopCanvasView {
     hwnd_configured: bool,
+    has_geist: bool,
     dragging_id: Option<String>,
     drag_start_mouse: (f32, f32),
     drag_start_pos: (f32, f32),
+    /// Snapshot of widget `(x, y, enabled)` before entering Position Mode (for Discard).
+    saved_positions: Option<HashMap<String, (i32, i32, bool)>>,
     /// Smoothly animated visual `(x, y)` coordinates per widget ID.
     visual_pos: HashMap<String, (f32, f32)>,
+    /// Smooth fade-in opacity (`0.0 -> 1.0`) per widget ID.
+    widget_opacity: HashMap<String, f32>,
     tick_key: String,
+    data_runtime: alaat_engine::DataRuntime,
+    theme_cache: HashMap<String, alaat_engine::ThemePackage>,
 }
 
 impl DesktopCanvasView {
@@ -32,12 +46,25 @@ impl DesktopCanvasView {
         for w in &cx.global::<AppRuntimeState>().persisted.widgets {
             initial_pos.insert(w.id.clone(), (w.x as f32, w.y as f32));
         }
+        // Query DirectWrite once instead of every render frame.
+        let has_geist = cx
+            .text_system()
+            .all_font_names()
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case("Geist"));
 
-        // 60fps smooth layout animation when widgets move; 200ms idle when settled.
+        // Adaptive cadence: 16ms while animating (fade-in or move), 250ms if seconds shown, 500ms idle.
         cx.spawn(async move |this, cx| {
-            let mut animating = false;
+            let mut animating = true;
+            let mut needs_seconds = false;
             loop {
-                let interval = if animating { 16 } else { 80 };
+                let interval = if animating {
+                    16
+                } else if needs_seconds {
+                    250
+                } else {
+                    500
+                };
                 cx.background_executor()
                     .timer(Duration::from_millis(interval))
                     .await;
@@ -46,16 +73,57 @@ impl DesktopCanvasView {
                     .update(cx, |view, cx| {
                         let mut changed = false;
 
-                        // Smooth ease-out interpolation toward each widget's target (cfg.x, cfg.y).
-                        let targets: Vec<(String, f32, f32)> = cx
-                            .global::<AppRuntimeState>()
-                            .persisted
-                            .widgets
-                            .iter()
-                            .map(|w| (w.id.clone(), w.x as f32, w.y as f32))
-                            .collect();
+                        let (visible, show_secs, targets) = {
+                            let state = cx.global::<AppRuntimeState>();
+                            let vis = state.persisted.widgets_visible;
+                            let show_secs = vis
+                                && state.persisted.widgets.iter().any(|w| {
+                                    w.enabled
+                                        && ((w.kind == WidgetKind::DigitalClock && w.show_seconds)
+                                            || w.kind == WidgetKind::AnalogClock
+                                            || w.kind == WidgetKind::Custom)
+                                });
+                            let targets: Vec<(String, bool, f32, f32)> = state
+                                .persisted
+                                .widgets
+                                .iter()
+                                .map(|w| (w.id.clone(), w.enabled, w.x as f32, w.y as f32))
+                                .collect();
+                            (vis, show_secs, targets)
+                        };
+                        needs_seconds = show_secs;
 
-                        for (id, tx, ty) in targets {
+                        // Smooth ease-out position interpolation + fade-in (0 -> 1) & fade-out (1 -> 0).
+                        for (id, enabled, tx, ty) in targets {
+                            if !visible {
+                                view.widget_opacity.remove(&id);
+                                continue;
+                            }
+
+                            if !enabled {
+                                if let Some(op) = view.widget_opacity.get_mut(&id) {
+                                    *op *= 0.78;
+                                    if *op <= 0.02 {
+                                        view.widget_opacity.remove(&id);
+                                    } else {
+                                        still_animating = true;
+                                    }
+                                    changed = true;
+                                }
+                                continue;
+                            }
+
+                            let op = view.widget_opacity.entry(id.clone()).or_insert(0.0);
+                            if *op < 0.995 {
+                                *op += (1.0 - *op) * 0.16;
+                                if *op >= 0.995 {
+                                    *op = 1.0;
+                                } else {
+                                    still_animating = true;
+                                }
+                                changed = true;
+                            }
+
                             let entry = view.visual_pos.entry(id).or_insert((tx, ty));
                             let dx = tx - entry.0;
                             let dy = ty - entry.1;
@@ -71,19 +139,32 @@ impl DesktopCanvasView {
                             }
                         }
 
-                        let now = Local::now();
-                        let key = format!(
-                            "{}-{}-{}-{}-{}-{}",
-                            now.year(),
-                            now.month(),
-                            now.day(),
-                            now.hour(),
-                            now.minute(),
-                            now.second()
-                        );
-                        if key != view.tick_key {
-                            view.tick_key = key;
-                            changed = true;
+                        if visible {
+                            let now = Local::now();
+                            let key = if show_secs {
+                                format!(
+                                    "{}-{}-{}-{}-{}-{}",
+                                    now.year(),
+                                    now.month(),
+                                    now.day(),
+                                    now.hour(),
+                                    now.minute(),
+                                    now.second()
+                                )
+                            } else {
+                                format!(
+                                    "{}-{}-{}-{}-{}",
+                                    now.year(),
+                                    now.month(),
+                                    now.day(),
+                                    now.hour(),
+                                    now.minute()
+                                )
+                            };
+                            if key != view.tick_key {
+                                view.tick_key = key;
+                                changed = true;
+                            }
                         }
 
                         if changed {
@@ -101,11 +182,16 @@ impl DesktopCanvasView {
 
         Self {
             hwnd_configured: false,
+            has_geist,
             dragging_id: None,
             drag_start_mouse: (0.0, 0.0),
             drag_start_pos: (0.0, 0.0),
+            saved_positions: None,
             visual_pos: initial_pos,
+            widget_opacity: HashMap::new(),
             tick_key: String::new(),
+            data_runtime: alaat_engine::DataRuntime::new(),
+            theme_cache: HashMap::new(),
         }
     }
 
@@ -126,7 +212,7 @@ impl DesktopCanvasView {
                 state.canvas_size = (w_logical, h_logical);
                 state.canvas_scale = scale;
                 state.canvas_origin_phys = (wa.left, wa.top);
-                state.initial_top_active
+                false
             };
 
             window.resize(size(px(w_logical), px(h_logical)));
@@ -136,13 +222,23 @@ impl DesktopCanvasView {
     }
 
     fn enter_position_mode(&mut self, widget_id: String, window: &Window, cx: &mut Context<Self>) {
-        let hwnd = {
+        let (hwnd, snapshot) = {
             let state = cx.global_mut::<AppRuntimeState>();
+            let snap: HashMap<String, (i32, i32, bool)> = state
+                .persisted
+                .widgets
+                .iter()
+                .map(|w| (w.id.clone(), (w.x, w.y, w.enabled)))
+                .collect();
             state.menu_widget_id = None;
             state.positioning_widget_id = Some(widget_id);
             state.is_click_through = false;
-            state.canvas_hwnd().or_else(|| win32::hwnd_from_window(window))
+            (
+                state.canvas_hwnd().or_else(|| win32::hwnd_from_window(window)),
+                snap,
+            )
         };
+        self.saved_positions = Some(snapshot);
         if let Some(hwnd) = hwnd {
             win32::set_click_through(hwnd, false);
             win32::set_canvas_zorder(hwnd, true);
@@ -150,8 +246,9 @@ impl DesktopCanvasView {
         cx.notify();
     }
 
-    fn exit_position_mode(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn save_position_mode(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.dragging_id = None;
+        self.saved_positions = None;
         let hwnd = {
             let state = cx.global_mut::<AppRuntimeState>();
             state.positioning_widget_id = None;
@@ -166,21 +263,64 @@ impl DesktopCanvasView {
         cx.notify();
     }
 
-    fn open_edit_panel(&mut self, cx: &mut Context<Self>) {
-        let (mgr_hwnd, mgr_handle) = {
+    fn discard_position_mode(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.dragging_id = None;
+        let snapshot = self.saved_positions.take();
+        let hwnd = {
             let state = cx.global_mut::<AppRuntimeState>();
+            if let Some(snap) = snapshot {
+                for w in &mut state.persisted.widgets {
+                    if let Some(&(ox, oy, was_enabled)) = snap.get(&w.id) {
+                        w.x = ox;
+                        w.y = oy;
+                        w.enabled = was_enabled;
+                    }
+                }
+            }
+            state.positioning_widget_id = None;
             state.menu_widget_id = None;
-            state.active_tab = SidebarTab::InUse;
-            (state.manager_hwnd(), state.manager_handle)
+            state.canvas_hwnd().or_else(|| win32::hwnd_from_window(window))
         };
-        if let Some(hwnd) = mgr_hwnd {
-            win32::show_manager_window(hwnd);
+        if let Some(hwnd) = hwnd {
+            win32::set_canvas_zorder(hwnd, false);
         }
-        if let Some(h) = mgr_handle {
-            let _ = h.update(cx, |_, window, _| {
-                window.refresh();
-            });
+        refresh_manager(cx);
+        cx.notify();
+    }
+
+    fn remove_widget(&mut self, widget_id: String, cx: &mut Context<Self>) {
+        let exit_pos_hwnd = {
+            let state = cx.global_mut::<AppRuntimeState>();
+            if let Some(w) = state.get_widget_mut(&widget_id) {
+                w.enabled = false;
+            }
+            if state.menu_widget_id.as_deref() == Some(widget_id.as_str()) {
+                state.menu_widget_id = None;
+            }
+            // Keep Position Mode active if other widgets remain; only exit if none left.
+            let next_active = state
+                .persisted
+                .widgets
+                .iter()
+                .find(|w| w.enabled)
+                .map(|w| w.id.clone());
+            let mut drop_hwnd = None;
+            if state.positioning_widget_id.as_deref() == Some(widget_id.as_str()) {
+                state.positioning_widget_id = next_active;
+                if state.positioning_widget_id.is_none() {
+                    drop_hwnd = state.canvas_hwnd();
+                }
+            }
+            // Only persist immediately outside Position Mode; in Position Mode, Save commits changes.
+            if state.positioning_widget_id.is_none() {
+                state.save();
+            }
+            drop_hwnd
+        };
+        if let Some(hwnd) = exit_pos_hwnd {
+            win32::set_canvas_zorder(hwnd, false);
         }
+        refresh_manager(cx);
         cx.notify();
     }
 
@@ -230,34 +370,36 @@ impl DesktopCanvasView {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        let (is_positioning_this, start_pos) = {
+        let (is_edit_mode, start_pos) = {
             let state = cx.global::<AppRuntimeState>();
             let pos = state
                 .get_widget(&widget_id)
                 .map(|c| (c.x as f32, c.y as f32))
                 .unwrap_or((EDGE_PADDING, EDGE_PADDING));
-            (
-                state.positioning_widget_id.as_deref() == Some(widget_id.as_str()),
-                pos,
-            )
+            (state.positioning_widget_id.is_some(), pos)
         };
 
-        if is_positioning_this {
+        if is_edit_mode {
+            // In Position Mode, ANY widget can be dragged freely onto the grid.
             let mx: f32 = event.position.x.into();
             let my: f32 = event.position.y.into();
-            self.dragging_id = Some(widget_id);
+            self.dragging_id = Some(widget_id.clone());
             self.drag_start_mouse = (mx, my);
             self.drag_start_pos = start_pos;
+            cx.global_mut::<AppRuntimeState>().positioning_widget_id = Some(widget_id);
             cx.notify();
         } else {
-            let state = cx.global_mut::<AppRuntimeState>();
-            if state.positioning_widget_id.is_some() {
-                return;
-            }
-            if state.menu_widget_id.as_deref() == Some(widget_id.as_str()) {
-                state.menu_widget_id = None;
-            } else {
-                state.menu_widget_id = Some(widget_id);
+            let canvas_hwnd = {
+                let state = cx.global_mut::<AppRuntimeState>();
+                if state.menu_widget_id.as_deref() == Some(widget_id.as_str()) {
+                    state.menu_widget_id = None;
+                } else {
+                    state.menu_widget_id = Some(widget_id);
+                }
+                state.canvas_hwnd()
+            };
+            if let Some(hwnd) = canvas_hwnd {
+                win32::set_canvas_zorder(hwnd, false);
             }
             cx.notify();
         }
@@ -298,7 +440,59 @@ fn days_in_month(year: i32, month: u32) -> u32 {
         .unwrap_or(30)
 }
 
-pub fn render_dot_matrix(cols: usize, rows: usize, progress: f32) -> impl IntoElement {
+pub fn render_analog_clock_canvas(theme: WidgetTheme) -> impl IntoElement {
+    let dark = theme == WidgetTheme::Dark;
+    let now = Local::now();
+    let secs = now.second() as f32;
+    let mins = now.minute() as f32 + secs / 60.0;
+    let hrs = (now.hour() % 12) as f32 + mins / 60.0;
+
+    // Angles in radians where 0 is 12 o'clock and increases clockwise.
+    let tau = std::f32::consts::TAU;
+    let hour_angle = (hrs / 12.0) * tau;
+    let min_angle = (mins / 60.0) * tau;
+    let sec_angle = (secs / 60.0) * tau;
+
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let cx_pt = ox + w * 0.5;
+            let cy_pt = oy + h * 0.5;
+            let r = w.min(h) * 0.5;
+            let scale = r / 80.0;
+            let ink = if dark {
+                hsla(0.0, 0.0, 0.96, 1.0)
+            } else {
+                hsla(0.0, 0.0, 0.04, 1.0)
+            };
+
+            let draw_hand = |angle: f32, forward: f32, tail: f32, stroke_w: f32, window: &mut Window| {
+                let sin_a = angle.sin();
+                let cos_a = angle.cos();
+                let p0 = point(px(cx_pt - sin_a * tail), px(cy_pt + cos_a * tail));
+                let p1 = point(px(cx_pt + sin_a * forward), px(cy_pt - cos_a * forward));
+                let mut builder = PathBuilder::stroke(px(stroke_w.max(1.0)));
+                builder.move_to(p0);
+                builder.line_to(p1);
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, ink);
+                }
+            };
+
+            draw_hand(hour_angle, r * 0.44, r * 0.14, 4.6 * scale, window);
+            draw_hand(min_angle, r * 0.68, r * 0.16, 2.5 * scale, window);
+            draw_hand(sec_angle, r * 0.78, r * 0.20, 1.15 * scale, window);
+        },
+    )
+    .size_full()
+}
+
+pub fn render_dot_matrix(cols: usize, rows: usize, progress: f32, theme: WidgetTheme) -> impl IntoElement {
+    let dark = theme == WidgetTheme::Dark;
     let total = cols * rows;
     let filled = (progress * total as f32).round() as usize;
 
@@ -315,8 +509,16 @@ pub fn render_dot_matrix(cols: usize, rows: usize, progress: f32) -> impl IntoEl
             let cell_w = w / cols as f32;
             let cell_h = h / rows as f32;
             let d = (cell_w.min(cell_h) * 0.66).max(2.0);
-            let dark = hsla(0.0, 0.0, 0.05, 1.0);
-            let light = hsla(0.0, 0.0, 0.88, 1.0);
+            let active_col = if dark {
+                hsla(0.0, 0.0, 0.96, 1.0)
+            } else {
+                hsla(0.0, 0.0, 0.05, 1.0)
+            };
+            let rest_col = if dark {
+                hsla(0.0, 0.0, 0.20, 1.0)
+            } else {
+                hsla(0.0, 0.0, 0.88, 1.0)
+            };
 
             for r in 0..rows {
                 for c in 0..cols {
@@ -327,7 +529,7 @@ pub fn render_dot_matrix(cols: usize, rows: usize, progress: f32) -> impl IntoEl
                         point(px(cx_pt - d / 2.0), px(cy_pt - d / 2.0)),
                         size(px(d), px(d)),
                     );
-                    let mut q = fill(db, if idx < filled { dark } else { light });
+                    let mut q = fill(db, if idx < filled { active_col } else { rest_col });
                     q.corner_radii = px(d / 2.0).into();
                     window.paint_quad(q);
                 }
@@ -337,7 +539,8 @@ pub fn render_dot_matrix(cols: usize, rows: usize, progress: f32) -> impl IntoEl
     .size_full()
 }
 
-fn render_mini_month_grid(compact: bool) -> impl IntoElement {
+fn render_mini_month_grid(compact: bool, theme: WidgetTheme) -> impl IntoElement {
+    let dark = theme == WidgetTheme::Dark;
     let now = Local::now();
     let year = now.year();
     let month = now.month();
@@ -350,6 +553,14 @@ fn render_mini_month_grid(compact: bool) -> impl IntoElement {
     let header_fs = if compact { 9.5 } else { 10.0 };
     let day_fs = if compact { 9.5 } else { 10.0 };
     let cell_sz = if compact { 16.5 } else { 18.5 };
+    let fg_main = if dark { 0xfafafa } else { 0x111827 };
+    let fg_muted = if dark { 0x71717a } else { 0x9ca3af };
+    let today_bg = if dark {
+        hsla(0.0, 0.0, 0.96, 1.0)
+    } else {
+        hsla(0.0, 0.0, 0.04, 1.0)
+    };
+    let today_fg = if dark { 0x0a0a0a } else { 0xffffff };
 
     let mut grid = div().flex().flex_col().gap(px(if compact { 1.0 } else { 2.0 }));
 
@@ -363,7 +574,7 @@ fn render_mini_month_grid(compact: bool) -> impl IntoElement {
                 .justify_center()
                 .text_size(px(header_fs))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if i >= 5 { rgb(0x9ca3af) } else { rgb(0x111827) })
+                .text_color(rgb(if i >= 5 { fg_muted } else { fg_main }))
                 .child(*lbl),
         );
     }
@@ -384,7 +595,7 @@ fn render_mini_month_grid(compact: bool) -> impl IntoElement {
                     .size(px(cell_sz))
                     .rounded_full()
                     .bg(if is_today {
-                        hsla(0.0, 0.0, 0.04, 1.0)
+                        today_bg
                     } else {
                         hsla(0.0, 0.0, 0.0, 0.0)
                     })
@@ -397,13 +608,13 @@ fn render_mini_month_grid(compact: bool) -> impl IntoElement {
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(if is_today {
-                        rgb(0xffffff)
+                    .text_color(rgb(if is_today {
+                        today_fg
                     } else if is_weekend {
-                        rgb(0x9ca3af)
+                        fg_muted
                     } else {
-                        rgb(0x111827)
-                    })
+                        fg_main
+                    }))
                     .child(if is_valid {
                         day_num.to_string()
                     } else {
@@ -418,12 +629,21 @@ fn render_mini_month_grid(compact: bool) -> impl IntoElement {
     grid
 }
 
-fn render_week_strip_body() -> impl IntoElement {
+fn render_week_strip_body(theme: WidgetTheme) -> impl IntoElement {
+    let dark = theme == WidgetTheme::Dark;
     let now = Local::now();
     let month_name = now.format("%B").to_string();
     let today = now.date_naive();
     let offset = today.weekday().num_days_from_monday() as i64;
     let monday = today - chrono::Duration::days(offset);
+    let fg_main = if dark { 0xfafafa } else { 0x111827 };
+    let fg_muted = if dark { 0x71717a } else { 0x9ca3af };
+    let today_bg = if dark {
+        hsla(0.0, 0.0, 0.96, 1.0)
+    } else {
+        hsla(0.0, 0.0, 0.04, 1.0)
+    };
+    let today_fg = if dark { 0x0a0a0a } else { 0xffffff };
 
     let mut days_row = div().flex().items_center().justify_between().w_full();
     for (i, lbl) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].iter().enumerate() {
@@ -441,11 +661,7 @@ fn render_week_strip_body() -> impl IntoElement {
                     div()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_weekend {
-                            rgb(0x9ca3af)
-                        } else {
-                            rgb(0x111827)
-                        })
+                        .text_color(rgb(if is_weekend { fg_muted } else { fg_main }))
                         .child(*lbl),
                 )
                 .child(
@@ -453,7 +669,7 @@ fn render_week_strip_body() -> impl IntoElement {
                         .size(px(30.0))
                         .rounded_full()
                         .bg(if is_today {
-                            hsla(0.0, 0.0, 0.04, 1.0)
+                            today_bg
                         } else {
                             hsla(0.0, 0.0, 0.0, 0.0)
                         })
@@ -466,13 +682,13 @@ fn render_week_strip_body() -> impl IntoElement {
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_color(if is_today {
-                            rgb(0xffffff)
+                        .text_color(rgb(if is_today {
+                            today_fg
                         } else if is_weekend {
-                            rgb(0x9ca3af)
+                            fg_muted
                         } else {
-                            rgb(0x111827)
-                        })
+                            fg_main
+                        }))
                         .child(d.day().to_string()),
                 ),
         );
@@ -488,13 +704,90 @@ fn render_week_strip_body() -> impl IntoElement {
             div()
                 .text_size(px(17.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0x0a0a0a))
+                .text_color(rgb(fg_main))
                 .child(month_name),
         )
         .child(days_row)
 }
 
+impl DesktopCanvasView {
+    fn render_custom_or_builtin(&mut self, cfg: &WidgetConfig) -> gpui::AnyElement {
+        if cfg.kind != WidgetKind::Custom {
+            return render_widget_body(cfg).into_any_element();
+        }
+
+        let (Some(theme_path), Some(widget_id)) = (
+            cfg.custom_theme_path.as_deref(),
+            cfg.custom_widget_id.as_deref(),
+        ) else {
+            return render_custom_error(cfg, "Missing theme path or widget id");
+        };
+
+        if !self.theme_cache.contains_key(theme_path) {
+            match alaat_engine::load_theme(theme_path) {
+                Ok(pkg) => {
+                    self.theme_cache.insert(theme_path.to_string(), pkg);
+                }
+                Err(err) => {
+                    return render_custom_error(cfg, &err.to_string());
+                }
+            }
+        }
+
+        let Some(theme_pkg) = self.theme_cache.get(theme_path) else {
+            return render_custom_error(cfg, "Theme not loaded");
+        };
+
+        let Some(widget_pkg) = theme_pkg.widgets.iter().find(|w| w.config.id == widget_id) else {
+            return render_custom_error(cfg, "Widget not found in theme folder");
+        };
+
+        let data = self.data_runtime.collect(&widget_pkg.config, None);
+        match alaat_engine::resolve_widget(theme_pkg, widget_pkg, &data) {
+            Ok(resolved) => alaat_engine::gpui_renderer::render_widget(&resolved),
+            Err(err) => render_custom_error(cfg, &err.to_string()),
+        }
+    }
+}
+
+fn render_custom_error(cfg: &WidgetConfig, message: &str) -> gpui::AnyElement {
+    let (w, h) = cfg.logical_size();
+    div()
+        .w(px(w))
+        .h(px(h))
+        .p(px(12.0))
+        .rounded(px(WIDGET_CORNER_RADIUS))
+        .bg(rgb(0x18181b))
+        .border_1()
+        .border_color(rgb(0xdc2626))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xfca5a5))
+                .child(cfg.display_label()),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(0xe4e4e7))
+                .child(message.to_string()),
+        )
+        .into_any_element()
+}
+
 fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
+    let theme = cfg.theme;
+    let dark = theme == WidgetTheme::Dark;
+    let card_bg = if dark { 0x111113 } else { 0xffffff };
+    let fg_main = if dark { 0xfafafa } else { 0x0a0a0a };
+    let fg_sub = if dark { 0xa1a1aa } else { 0x4b5563 };
+    let fg_muted = if dark { 0x71717a } else { 0x9ca3af };
+
     match cfg.kind {
         WidgetKind::DigitalClock => {
             let text_color = hsla(0.0, 0.0, 1.0, cfg.text_opacity);
@@ -505,6 +798,7 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
 
             div()
                 .size_full()
+                .when(dark, |el| el.rounded(px(WIDGET_CORNER_RADIUS)).bg(rgb(card_bg)))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -561,10 +855,16 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                 })
                 .into_any_element()
         }
+        WidgetKind::AnalogClock => div()
+            .size_full()
+            .rounded(px(WIDGET_CORNER_RADIUS))
+            .bg(rgb(card_bg))
+            .child(render_analog_clock_canvas(theme))
+            .into_any_element(),
         WidgetKind::Date => div()
             .size_full()
             .rounded(px(WIDGET_CORNER_RADIUS))
-            .bg(rgb(0x111214))
+            .bg(rgb(card_bg))
             .px(px(16.0))
             .py(px(14.0))
             .flex()
@@ -579,27 +879,27 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(24.0))
-                            .line_height(px(25.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xff453a))
+                            .text_size(px(22.0))
+                            .line_height(px(24.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(fg_main))
                             .child(cfg.format_weekday_short()),
                     )
                     .child(
                         div()
-                            .text_size(px(24.0))
-                            .line_height(px(25.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0x9ca3af))
+                            .text_size(px(22.0))
+                            .line_height(px(24.0))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgb(fg_muted))
                             .child(cfg.format_month_short()),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(88.0))
-                    .line_height(px(84.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xffffff))
+                    .text_size(px(86.0))
+                    .line_height(px(82.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(fg_main))
                     .child(cfg.format_day_num()),
             )
             .into_any_element(),
@@ -608,7 +908,7 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
             div()
                 .size_full()
                 .rounded(px(WIDGET_CORNER_RADIUS))
-                .bg(rgb(0xffffff))
+                .bg(rgb(card_bg))
                 .p(px(14.0))
                 .flex()
                 .flex_col()
@@ -622,17 +922,17 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                             div()
                                 .text_size(px(16.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0x0a0a0a))
+                                .text_color(rgb(fg_main))
                                 .child("Day"),
                         )
                         .child(
                             div()
                                 .text_size(px(15.0))
-                                .text_color(rgb(0x4b5563))
+                                .text_color(rgb(fg_sub))
                                 .child(format!("{}%", (pct * 100.0).round() as i32)),
                         ),
                 )
-                .child(div().flex_1().w_full().child(render_dot_matrix(6, 4, pct)))
+                .child(div().flex_1().w_full().child(render_dot_matrix(6, 4, pct, theme)))
                 .into_any_element()
         }
         WidgetKind::YearProgress => {
@@ -640,7 +940,7 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
             div()
                 .size_full()
                 .rounded(px(WIDGET_CORNER_RADIUS))
-                .bg(rgb(0xffffff))
+                .bg(rgb(card_bg))
                 .p(px(20.0))
                 .flex()
                 .flex_col()
@@ -654,17 +954,17 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                             div()
                                 .text_size(px(20.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0x0a0a0a))
+                                .text_color(rgb(fg_main))
                                 .child("Year"),
                         )
                         .child(
                             div()
                                 .text_size(px(19.0))
-                                .text_color(rgb(0x4b5563))
+                                .text_color(rgb(fg_sub))
                                 .child(format!("{}%", (pct * 100.0).round() as i32)),
                         ),
                 )
-                .child(div().flex_1().w_full().child(render_dot_matrix(14, 10, pct)))
+                .child(div().flex_1().w_full().child(render_dot_matrix(14, 10, pct, theme)))
                 .into_any_element()
         }
         WidgetKind::MonthCalendar => {
@@ -672,7 +972,7 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
             div()
                 .size_full()
                 .rounded(px(WIDGET_CORNER_RADIUS))
-                .bg(rgb(0xffffff))
+                .bg(rgb(card_bg))
                 .p(px(12.0))
                 .flex()
                 .flex_col()
@@ -681,17 +981,17 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                     div()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0x0a0a0a))
+                        .text_color(rgb(fg_main))
                         .child(month),
                 )
-                .child(render_mini_month_grid(true))
+                .child(render_mini_month_grid(true, theme))
                 .into_any_element()
         }
         WidgetKind::WeekStrip => div()
             .size_full()
             .rounded(px(WIDGET_CORNER_RADIUS))
-            .bg(rgb(0xffffff))
-            .child(render_week_strip_body())
+            .bg(rgb(card_bg))
+            .child(render_week_strip_body(theme))
             .into_any_element(),
         WidgetKind::CalendarSplit => {
             let now = Local::now();
@@ -701,7 +1001,7 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
             div()
                 .size_full()
                 .rounded(px(WIDGET_CORNER_RADIUS))
-                .bg(rgb(0xffffff))
+                .bg(rgb(card_bg))
                 .p(px(16.0))
                 .flex()
                 .items_center()
@@ -720,14 +1020,14 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                                 .child(
                                     div()
                                         .text_size(px(13.0))
-                                        .text_color(rgb(0x9ca3af))
+                                        .text_color(rgb(fg_muted))
                                         .child(month),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(15.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0x0a0a0a))
+                                        .text_color(rgb(fg_main))
                                         .child(weekday),
                                 ),
                         )
@@ -736,13 +1036,14 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                                 .text_size(px(62.0))
                                 .line_height(px(60.0))
                                 .font_weight(FontWeight::NORMAL)
-                                .text_color(rgb(0x0a0a0a))
+                                .text_color(rgb(fg_main))
                                 .child(day_str),
                         ),
                 )
-                .child(div().w(px(136.0)).child(render_mini_month_grid(false)))
+                .child(div().w(px(136.0)).child(render_mini_month_grid(false, theme)))
                 .into_any_element()
         }
+        WidgetKind::Custom => div().into_any_element(),
     }
 }
 
@@ -845,7 +1146,7 @@ impl Render for DesktopCanvasView {
                 .persisted
                 .widgets
                 .iter()
-                .filter(|w| w.enabled)
+                .filter(|w| w.enabled || self.widget_opacity.contains_key(&w.id))
                 .cloned()
                 .collect();
             (
@@ -864,11 +1165,14 @@ impl Render for DesktopCanvasView {
             })
         });
 
+        let has_geist = self.has_geist;
+
         let mut root = div()
             .id("rainmeter-desktop-canvas")
             .relative()
             .w(px(canvas_size.0))
             .h(px(canvas_size.1))
+            .when(has_geist, |el| el.font_family("Geist"))
             .bg(hsla(0.0, 0.0, 0.0, 0.0))
             .on_mouse_move(cx.listener(Self::on_canvas_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_canvas_mouse_up))
@@ -905,14 +1209,14 @@ impl Render for DesktopCanvasView {
                 let wid = cfg.id.clone();
                 let wid_down = cfg.id.clone();
                 let wid_pos = cfg.id.clone();
+                let wid_close = cfg.id.clone();
+                let is_edit_mode = positioning_id.is_some();
                 let is_menu = menu_id.as_deref() == Some(wid.as_str());
-                let is_pos = positioning_id.as_deref() == Some(wid.as_str());
+                let is_pos = is_edit_mode;
                 let is_dragging = self.dragging_id.as_deref() == Some(wid.as_str());
 
                 let border = if is_pos {
                     hsla(0.58, 0.90, 0.68, 0.90)
-                } else if is_menu {
-                    hsla(0.0, 0.0, 0.0, 0.90)
                 } else {
                     hsla(0.0, 0.0, 0.0, 0.0)
                 };
@@ -922,6 +1226,7 @@ impl Render for DesktopCanvasView {
                     .get(&wid)
                     .copied()
                     .unwrap_or((cfg.x as f32, cfg.y as f32));
+                let opacity = self.widget_opacity.get(&wid).copied().unwrap_or(0.0);
 
                 root = root.child(
                     div()
@@ -931,6 +1236,7 @@ impl Render for DesktopCanvasView {
                         .top(px(vy))
                         .w(px(ww))
                         .h(px(wh))
+                        .opacity(opacity)
                         .rounded(px(WIDGET_CORNER_RADIUS))
                         .border_2()
                         .border_color(border)
@@ -950,125 +1256,159 @@ impl Render for DesktopCanvasView {
                                 this.on_widget_mouse_down(wid_down.clone(), event, cx);
                             }),
                         )
-                        .child(render_widget_body(&cfg))
-                        // Left-click Edit | Position pill menu (centered)
+                        .child(self.render_custom_or_builtin(&cfg))
+                        // Top-left Position icon shown when widget is clicked (outside Position Mode).
                         .when(is_menu && !is_pos, |el| {
                             el.child(
                                 div()
+                                    .id(SharedString::from(format!("pos-{}", wid)))
                                     .absolute()
-                                    .bottom(px(8.0))
-                                    .left_0()
-                                    .right_0()
+                                    .top(px(-10.0))
+                                    .left(px(-10.0))
+                                    .size(px(26.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x18181b))
+                                    .border_1()
+                                    .border_color(hsla(0.0, 0.0, 1.0, 0.22))
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(rgb(0x2563eb)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.enter_position_mode(wid_pos.clone(), window, cx);
+                                    }))
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .p(px(3.0))
-                                            .rounded(px(999.0))
-                                            .bg(hsla(0.0, 0.0, 0.05, 0.94))
-                                            .border_1()
-                                            .border_color(hsla(0.0, 0.0, 1.0, 0.16))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!("edit-{}", wid)))
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(hsla(0.0, 0.0, 1.0, 0.10))
-                                                    .hover(|st| st.bg(hsla(0.0, 0.0, 1.0, 0.18)))
-                                                    .cursor_pointer()
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(0xf8fafc))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.open_edit_panel(cx);
-                                                    }))
-                                                    .child("Edit"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!("pos-{}", wid)))
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(rgb(0x2563eb))
-                                                    .hover(|st| st.bg(rgb(0x3b82f6)))
-                                                    .cursor_pointer()
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(0xffffff))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.enter_position_mode(
-                                                                wid_pos.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child("Position"),
-                                            ),
+                                        svg()
+                                            .data(ICON_MOVE_SVG)
+                                            .size(px(13.0))
+                                            .text_color(rgb(0xffffff)),
                                     ),
                             )
                         })
-                        // Position Mode Done pill (centered)
-                        .when(is_pos, |el| {
+                        // Top-right Close/Remove icon shown on clicked widget OR on ALL widgets in Position Mode.
+                        .when(is_menu || is_pos, |el| {
                             el.child(
                                 div()
+                                    .id(SharedString::from(format!("close-{}", wid)))
                                     .absolute()
-                                    .bottom(px(8.0))
-                                    .left_0()
-                                    .right_0()
+                                    .top(px(-10.0))
+                                    .right(px(-10.0))
+                                    .size(px(26.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x18181b))
+                                    .border_1()
+                                    .border_color(hsla(0.0, 0.0, 1.0, 0.22))
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(rgb(0xdc2626)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_widget(wid_close.clone(), cx);
+                                    }))
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .p(px(3.0))
-                                            .rounded(px(999.0))
-                                            .bg(hsla(0.0, 0.0, 0.05, 0.92))
-                                            .border_1()
-                                            .border_color(hsla(0.58, 0.9, 0.70, 0.45))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "done-{}",
-                                                        wid
-                                                    )))
-                                                    .px(px(12.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(rgb(0x2563eb))
-                                                    .hover(|st| st.bg(rgb(0x3b82f6)))
-                                                    .cursor_pointer()
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xffffff))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.exit_position_mode(window, cx);
-                                                        },
-                                                    ))
-                                                    .child("Done"),
-                                            ),
+                                        svg()
+                                            .data(ICON_CLOSE_SVG)
+                                            .size(px(13.0))
+                                            .text_color(rgb(0xffffff)),
                                     ),
                             )
                         }),
                 );
             }
+        }
+
+        // Bottom-center Save & Discard action bar while in Position Mode
+        if positioning_id.is_some() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(28.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .p(px(6.0))
+                            .rounded_full()
+                            .bg(hsla(0.0, 0.0, 0.09, 0.94))
+                            .border_1()
+                            .border_color(hsla(0.0, 0.0, 1.0, 0.14))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("canvas-pos-discard-btn")
+                                    .h(px(36.0))
+                                    .px(px(14.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x27272a))
+                                    .hover(|st| st.bg(rgb(0x3f3f46)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.discard_position_mode(window, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .data(ICON_CLOSE_SVG)
+                                            .size(px(14.0))
+                                            .text_color(rgb(0xfafafa)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xfafafa))
+                                            .child("Discard"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("canvas-pos-save-btn")
+                                    .h(px(36.0))
+                                    .px(px(16.0))
+                                    .rounded_full()
+                                    .bg(rgb(0xfafafa))
+                                    .hover(|st| st.bg(rgb(0xe4e4e7)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_position_mode(window, cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .data(ICON_CHECK_SVG)
+                                            .size(px(14.0))
+                                            .text_color(rgb(0x09090b)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0x09090b))
+                                            .child("Save"),
+                                    ),
+                            ),
+                    ),
+            );
         }
 
         root

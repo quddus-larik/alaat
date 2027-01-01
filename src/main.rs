@@ -136,6 +136,11 @@ fn main() {
                     let _ = menu_open;
 
                     if let Some(chwnd) = canvas_hwnd {
+                        // Re-show desktop canvas if Win+D minimized or hid it.
+                        if is_visible {
+                            win32::ensure_canvas_visible(chwnd, positioning);
+                        }
+
                         if let Some(hit) = cursor_hit {
                             let want_click_through = !hit;
                             let changed = {
@@ -152,17 +157,10 @@ fn main() {
                             }
                         }
 
-                        // Always keep desktop canvas behind other apps whenever not in Position Mode.
-                        let _ = (initial_top, saw_fore);
+                        // Always keep desktop canvas at HWND_BOTTOM (even behind Manager) unless in Position Mode.
+                        let _ = (initial_top, saw_fore, manager_hwnd);
                         if !positioning {
-                            if let Some(fore) = win32::get_foreground_hwnd() {
-                                let fore_isize = fore.0 as isize;
-                                let is_alaat_fore = manager_hwnd == Some(fore_isize)
-                                    || fore_isize == chwnd.0 as isize;
-                                if !is_alaat_fore {
-                                    win32::set_canvas_zorder(chwnd, false);
-                                }
-                            }
+                            win32::set_canvas_zorder(chwnd, false);
                         }
                     }
                 });

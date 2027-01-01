@@ -10,7 +10,7 @@ use gpui::{
 
 use crate::state::{
     AppRuntimeState, EDGE_PADDING, GRID_STEP, WIDGET_CORNER_RADIUS, WidgetConfig, WidgetKind,
-    snap_to_canvas_grid,
+    WidgetTheme, snap_to_canvas_grid,
 };
 use crate::win32;
 
@@ -90,10 +90,23 @@ impl DesktopCanvasView {
                         };
                         needs_seconds = show_secs;
 
-                        // Smooth ease-out position interpolation + fade-in opacity (0 -> 1).
+                        // Smooth ease-out position interpolation + fade-in (0 -> 1) & fade-out (1 -> 0).
                         for (id, enabled, tx, ty) in targets {
-                            if !visible || !enabled {
+                            if !visible {
                                 view.widget_opacity.remove(&id);
+                                continue;
+                            }
+
+                            if !enabled {
+                                if let Some(op) = view.widget_opacity.get_mut(&id) {
+                                    *op *= 0.78;
+                                    if *op <= 0.02 {
+                                        view.widget_opacity.remove(&id);
+                                    } else {
+                                        still_animating = true;
+                                    }
+                                    changed = true;
+                                }
                                 continue;
                             }
 
@@ -270,7 +283,7 @@ impl DesktopCanvasView {
     }
 
     fn remove_widget(&mut self, widget_id: String, cx: &mut Context<Self>) {
-        {
+        let exit_pos_hwnd = {
             let state = cx.global_mut::<AppRuntimeState>();
             if let Some(w) = state.get_widget_mut(&widget_id) {
                 w.enabled = false;
@@ -278,10 +291,25 @@ impl DesktopCanvasView {
             if state.menu_widget_id.as_deref() == Some(widget_id.as_str()) {
                 state.menu_widget_id = None;
             }
+            // Keep Position Mode active if other widgets remain; only exit if none left.
+            let next_active = state
+                .persisted
+                .widgets
+                .iter()
+                .find(|w| w.enabled)
+                .map(|w| w.id.clone());
+            let mut drop_hwnd = None;
             if state.positioning_widget_id.as_deref() == Some(widget_id.as_str()) {
-                state.positioning_widget_id = None;
+                state.positioning_widget_id = next_active;
+                if state.positioning_widget_id.is_none() {
+                    drop_hwnd = state.canvas_hwnd();
+                }
             }
             state.save();
+            drop_hwnd
+        };
+        if let Some(hwnd) = exit_pos_hwnd {
+            win32::set_canvas_zorder(hwnd, false);
         }
         refresh_manager(cx);
         cx.notify();
@@ -352,11 +380,17 @@ impl DesktopCanvasView {
             cx.global_mut::<AppRuntimeState>().positioning_widget_id = Some(widget_id);
             cx.notify();
         } else {
-            let state = cx.global_mut::<AppRuntimeState>();
-            if state.menu_widget_id.as_deref() == Some(widget_id.as_str()) {
-                state.menu_widget_id = None;
-            } else {
-                state.menu_widget_id = Some(widget_id);
+            let canvas_hwnd = {
+                let state = cx.global_mut::<AppRuntimeState>();
+                if state.menu_widget_id.as_deref() == Some(widget_id.as_str()) {
+                    state.menu_widget_id = None;
+                } else {
+                    state.menu_widget_id = Some(widget_id);
+                }
+                state.canvas_hwnd()
+            };
+            if let Some(hwnd) = canvas_hwnd {
+                win32::set_canvas_zorder(hwnd, false);
             }
             cx.notify();
         }
@@ -397,7 +431,8 @@ fn days_in_month(year: i32, month: u32) -> u32 {
         .unwrap_or(30)
 }
 
-pub fn render_analog_clock_canvas() -> impl IntoElement {
+pub fn render_analog_clock_canvas(theme: WidgetTheme) -> impl IntoElement {
+    let dark = theme == WidgetTheme::Dark;
     let now = Local::now();
     let secs = now.second() as f32;
     let mins = now.minute() as f32 + secs / 60.0;
@@ -420,7 +455,11 @@ pub fn render_analog_clock_canvas() -> impl IntoElement {
             let cy_pt = oy + h * 0.5;
             let r = w.min(h) * 0.5;
             let scale = r / 80.0;
-            let ink = hsla(0.0, 0.0, 0.04, 1.0);
+            let ink = if dark {
+                hsla(0.0, 0.0, 0.96, 1.0)
+            } else {
+                hsla(0.0, 0.0, 0.04, 1.0)
+            };
 
             let draw_hand = |angle: f32, forward: f32, tail: f32, stroke_w: f32, window: &mut Window| {
                 let sin_a = angle.sin();
@@ -435,7 +474,6 @@ pub fn render_analog_clock_canvas() -> impl IntoElement {
                 }
             };
 
-            // Minimalist watch hands matching reference: thick hour, medium minute, hair-thin second.
             draw_hand(hour_angle, r * 0.44, r * 0.14, 4.6 * scale, window);
             draw_hand(min_angle, r * 0.68, r * 0.16, 2.5 * scale, window);
             draw_hand(sec_angle, r * 0.78, r * 0.20, 1.15 * scale, window);
@@ -444,7 +482,8 @@ pub fn render_analog_clock_canvas() -> impl IntoElement {
     .size_full()
 }
 
-pub fn render_dot_matrix(cols: usize, rows: usize, progress: f32) -> impl IntoElement {
+pub fn render_dot_matrix(cols: usize, rows: usize, progress: f32, theme: WidgetTheme) -> impl IntoElement {
+    let dark = theme == WidgetTheme::Dark;
     let total = cols * rows;
     let filled = (progress * total as f32).round() as usize;
 
@@ -461,8 +500,16 @@ pub fn render_dot_matrix(cols: usize, rows: usize, progress: f32) -> impl IntoEl
             let cell_w = w / cols as f32;
             let cell_h = h / rows as f32;
             let d = (cell_w.min(cell_h) * 0.66).max(2.0);
-            let dark = hsla(0.0, 0.0, 0.05, 1.0);
-            let light = hsla(0.0, 0.0, 0.88, 1.0);
+            let active_col = if dark {
+                hsla(0.0, 0.0, 0.96, 1.0)
+            } else {
+                hsla(0.0, 0.0, 0.05, 1.0)
+            };
+            let rest_col = if dark {
+                hsla(0.0, 0.0, 0.20, 1.0)
+            } else {
+                hsla(0.0, 0.0, 0.88, 1.0)
+            };
 
             for r in 0..rows {
                 for c in 0..cols {
@@ -473,7 +520,7 @@ pub fn render_dot_matrix(cols: usize, rows: usize, progress: f32) -> impl IntoEl
                         point(px(cx_pt - d / 2.0), px(cy_pt - d / 2.0)),
                         size(px(d), px(d)),
                     );
-                    let mut q = fill(db, if idx < filled { dark } else { light });
+                    let mut q = fill(db, if idx < filled { active_col } else { rest_col });
                     q.corner_radii = px(d / 2.0).into();
                     window.paint_quad(q);
                 }
@@ -483,7 +530,8 @@ pub fn render_dot_matrix(cols: usize, rows: usize, progress: f32) -> impl IntoEl
     .size_full()
 }
 
-fn render_mini_month_grid(compact: bool) -> impl IntoElement {
+fn render_mini_month_grid(compact: bool, theme: WidgetTheme) -> impl IntoElement {
+    let dark = theme == WidgetTheme::Dark;
     let now = Local::now();
     let year = now.year();
     let month = now.month();
@@ -496,6 +544,14 @@ fn render_mini_month_grid(compact: bool) -> impl IntoElement {
     let header_fs = if compact { 9.5 } else { 10.0 };
     let day_fs = if compact { 9.5 } else { 10.0 };
     let cell_sz = if compact { 16.5 } else { 18.5 };
+    let fg_main = if dark { 0xfafafa } else { 0x111827 };
+    let fg_muted = if dark { 0x71717a } else { 0x9ca3af };
+    let today_bg = if dark {
+        hsla(0.0, 0.0, 0.96, 1.0)
+    } else {
+        hsla(0.0, 0.0, 0.04, 1.0)
+    };
+    let today_fg = if dark { 0x0a0a0a } else { 0xffffff };
 
     let mut grid = div().flex().flex_col().gap(px(if compact { 1.0 } else { 2.0 }));
 
@@ -509,7 +565,7 @@ fn render_mini_month_grid(compact: bool) -> impl IntoElement {
                 .justify_center()
                 .text_size(px(header_fs))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if i >= 5 { rgb(0x9ca3af) } else { rgb(0x111827) })
+                .text_color(rgb(if i >= 5 { fg_muted } else { fg_main }))
                 .child(*lbl),
         );
     }
@@ -530,7 +586,7 @@ fn render_mini_month_grid(compact: bool) -> impl IntoElement {
                     .size(px(cell_sz))
                     .rounded_full()
                     .bg(if is_today {
-                        hsla(0.0, 0.0, 0.04, 1.0)
+                        today_bg
                     } else {
                         hsla(0.0, 0.0, 0.0, 0.0)
                     })
@@ -543,13 +599,13 @@ fn render_mini_month_grid(compact: bool) -> impl IntoElement {
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(if is_today {
-                        rgb(0xffffff)
+                    .text_color(rgb(if is_today {
+                        today_fg
                     } else if is_weekend {
-                        rgb(0x9ca3af)
+                        fg_muted
                     } else {
-                        rgb(0x111827)
-                    })
+                        fg_main
+                    }))
                     .child(if is_valid {
                         day_num.to_string()
                     } else {
@@ -564,12 +620,21 @@ fn render_mini_month_grid(compact: bool) -> impl IntoElement {
     grid
 }
 
-fn render_week_strip_body() -> impl IntoElement {
+fn render_week_strip_body(theme: WidgetTheme) -> impl IntoElement {
+    let dark = theme == WidgetTheme::Dark;
     let now = Local::now();
     let month_name = now.format("%B").to_string();
     let today = now.date_naive();
     let offset = today.weekday().num_days_from_monday() as i64;
     let monday = today - chrono::Duration::days(offset);
+    let fg_main = if dark { 0xfafafa } else { 0x111827 };
+    let fg_muted = if dark { 0x71717a } else { 0x9ca3af };
+    let today_bg = if dark {
+        hsla(0.0, 0.0, 0.96, 1.0)
+    } else {
+        hsla(0.0, 0.0, 0.04, 1.0)
+    };
+    let today_fg = if dark { 0x0a0a0a } else { 0xffffff };
 
     let mut days_row = div().flex().items_center().justify_between().w_full();
     for (i, lbl) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].iter().enumerate() {
@@ -587,11 +652,7 @@ fn render_week_strip_body() -> impl IntoElement {
                     div()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_weekend {
-                            rgb(0x9ca3af)
-                        } else {
-                            rgb(0x111827)
-                        })
+                        .text_color(rgb(if is_weekend { fg_muted } else { fg_main }))
                         .child(*lbl),
                 )
                 .child(
@@ -599,7 +660,7 @@ fn render_week_strip_body() -> impl IntoElement {
                         .size(px(30.0))
                         .rounded_full()
                         .bg(if is_today {
-                            hsla(0.0, 0.0, 0.04, 1.0)
+                            today_bg
                         } else {
                             hsla(0.0, 0.0, 0.0, 0.0)
                         })
@@ -612,13 +673,13 @@ fn render_week_strip_body() -> impl IntoElement {
                         } else {
                             FontWeight::NORMAL
                         })
-                        .text_color(if is_today {
-                            rgb(0xffffff)
+                        .text_color(rgb(if is_today {
+                            today_fg
                         } else if is_weekend {
-                            rgb(0x9ca3af)
+                            fg_muted
                         } else {
-                            rgb(0x111827)
-                        })
+                            fg_main
+                        }))
                         .child(d.day().to_string()),
                 ),
         );
@@ -634,13 +695,20 @@ fn render_week_strip_body() -> impl IntoElement {
             div()
                 .text_size(px(17.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0x0a0a0a))
+                .text_color(rgb(fg_main))
                 .child(month_name),
         )
         .child(days_row)
 }
 
 fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
+    let theme = cfg.theme;
+    let dark = theme == WidgetTheme::Dark;
+    let card_bg = if dark { 0x111113 } else { 0xffffff };
+    let fg_main = if dark { 0xfafafa } else { 0x0a0a0a };
+    let fg_sub = if dark { 0xa1a1aa } else { 0x4b5563 };
+    let fg_muted = if dark { 0x71717a } else { 0x9ca3af };
+
     match cfg.kind {
         WidgetKind::DigitalClock => {
             let text_color = hsla(0.0, 0.0, 1.0, cfg.text_opacity);
@@ -651,6 +719,7 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
 
             div()
                 .size_full()
+                .when(dark, |el| el.rounded(px(WIDGET_CORNER_RADIUS)).bg(rgb(card_bg)))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -710,13 +779,13 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
         WidgetKind::AnalogClock => div()
             .size_full()
             .rounded(px(WIDGET_CORNER_RADIUS))
-            .bg(rgb(0xffffff))
-            .child(render_analog_clock_canvas())
+            .bg(rgb(card_bg))
+            .child(render_analog_clock_canvas(theme))
             .into_any_element(),
         WidgetKind::Date => div()
             .size_full()
             .rounded(px(WIDGET_CORNER_RADIUS))
-            .bg(rgb(0x111214))
+            .bg(rgb(card_bg))
             .px(px(16.0))
             .py(px(14.0))
             .flex()
@@ -731,27 +800,27 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(24.0))
-                            .line_height(px(25.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xff453a))
+                            .text_size(px(22.0))
+                            .line_height(px(24.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(fg_main))
                             .child(cfg.format_weekday_short()),
                     )
                     .child(
                         div()
-                            .text_size(px(24.0))
-                            .line_height(px(25.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0x9ca3af))
+                            .text_size(px(22.0))
+                            .line_height(px(24.0))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(rgb(fg_muted))
                             .child(cfg.format_month_short()),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(88.0))
-                    .line_height(px(84.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xffffff))
+                    .text_size(px(86.0))
+                    .line_height(px(82.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(fg_main))
                     .child(cfg.format_day_num()),
             )
             .into_any_element(),
@@ -760,7 +829,7 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
             div()
                 .size_full()
                 .rounded(px(WIDGET_CORNER_RADIUS))
-                .bg(rgb(0xffffff))
+                .bg(rgb(card_bg))
                 .p(px(14.0))
                 .flex()
                 .flex_col()
@@ -774,17 +843,17 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                             div()
                                 .text_size(px(16.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0x0a0a0a))
+                                .text_color(rgb(fg_main))
                                 .child("Day"),
                         )
                         .child(
                             div()
                                 .text_size(px(15.0))
-                                .text_color(rgb(0x4b5563))
+                                .text_color(rgb(fg_sub))
                                 .child(format!("{}%", (pct * 100.0).round() as i32)),
                         ),
                 )
-                .child(div().flex_1().w_full().child(render_dot_matrix(6, 4, pct)))
+                .child(div().flex_1().w_full().child(render_dot_matrix(6, 4, pct, theme)))
                 .into_any_element()
         }
         WidgetKind::YearProgress => {
@@ -792,7 +861,7 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
             div()
                 .size_full()
                 .rounded(px(WIDGET_CORNER_RADIUS))
-                .bg(rgb(0xffffff))
+                .bg(rgb(card_bg))
                 .p(px(20.0))
                 .flex()
                 .flex_col()
@@ -806,17 +875,17 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                             div()
                                 .text_size(px(20.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0x0a0a0a))
+                                .text_color(rgb(fg_main))
                                 .child("Year"),
                         )
                         .child(
                             div()
                                 .text_size(px(19.0))
-                                .text_color(rgb(0x4b5563))
+                                .text_color(rgb(fg_sub))
                                 .child(format!("{}%", (pct * 100.0).round() as i32)),
                         ),
                 )
-                .child(div().flex_1().w_full().child(render_dot_matrix(14, 10, pct)))
+                .child(div().flex_1().w_full().child(render_dot_matrix(14, 10, pct, theme)))
                 .into_any_element()
         }
         WidgetKind::MonthCalendar => {
@@ -824,7 +893,7 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
             div()
                 .size_full()
                 .rounded(px(WIDGET_CORNER_RADIUS))
-                .bg(rgb(0xffffff))
+                .bg(rgb(card_bg))
                 .p(px(12.0))
                 .flex()
                 .flex_col()
@@ -833,17 +902,17 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                     div()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0x0a0a0a))
+                        .text_color(rgb(fg_main))
                         .child(month),
                 )
-                .child(render_mini_month_grid(true))
+                .child(render_mini_month_grid(true, theme))
                 .into_any_element()
         }
         WidgetKind::WeekStrip => div()
             .size_full()
             .rounded(px(WIDGET_CORNER_RADIUS))
-            .bg(rgb(0xffffff))
-            .child(render_week_strip_body())
+            .bg(rgb(card_bg))
+            .child(render_week_strip_body(theme))
             .into_any_element(),
         WidgetKind::CalendarSplit => {
             let now = Local::now();
@@ -853,7 +922,7 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
             div()
                 .size_full()
                 .rounded(px(WIDGET_CORNER_RADIUS))
-                .bg(rgb(0xffffff))
+                .bg(rgb(card_bg))
                 .p(px(16.0))
                 .flex()
                 .items_center()
@@ -872,14 +941,14 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                                 .child(
                                     div()
                                         .text_size(px(13.0))
-                                        .text_color(rgb(0x9ca3af))
+                                        .text_color(rgb(fg_muted))
                                         .child(month),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(15.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0x0a0a0a))
+                                        .text_color(rgb(fg_main))
                                         .child(weekday),
                                 ),
                         )
@@ -888,11 +957,11 @@ fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
                                 .text_size(px(62.0))
                                 .line_height(px(60.0))
                                 .font_weight(FontWeight::NORMAL)
-                                .text_color(rgb(0x0a0a0a))
+                                .text_color(rgb(fg_main))
                                 .child(day_str),
                         ),
                 )
-                .child(div().w(px(136.0)).child(render_mini_month_grid(false)))
+                .child(div().w(px(136.0)).child(render_mini_month_grid(false, theme)))
                 .into_any_element()
         }
     }
@@ -997,7 +1066,7 @@ impl Render for DesktopCanvasView {
                 .persisted
                 .widgets
                 .iter()
-                .filter(|w| w.enabled)
+                .filter(|w| w.enabled || self.widget_opacity.contains_key(&w.id))
                 .cloned()
                 .collect();
             (
@@ -1108,9 +1177,7 @@ impl Render for DesktopCanvasView {
                             }),
                         )
                         .child(render_widget_body(&cfg))
-                        // Overlapping corner controls shown when widget is clicked:
-                        // Top-left (-10px offset): Position icon
-                        // Top-right (-10px offset): Close/Remove icon
+                        // Top-left Position icon shown when widget is clicked (outside Position Mode).
                         .when(is_menu && !is_pos, |el| {
                             el.child(
                                 div()
@@ -1141,7 +1208,10 @@ impl Render for DesktopCanvasView {
                                             .text_color(rgb(0xffffff)),
                                     ),
                             )
-                            .child(
+                        })
+                        // Top-right Close/Remove icon shown on clicked widget OR on ALL widgets in Position Mode.
+                        .when(is_menu || is_pos, |el| {
+                            el.child(
                                 div()
                                     .id(SharedString::from(format!("close-{}", wid)))
                                     .absolute()

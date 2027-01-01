@@ -69,6 +69,13 @@ impl WidgetKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WidgetTheme {
+    #[default]
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WidgetConfig {
     pub id: String,
@@ -83,6 +90,8 @@ pub struct WidgetConfig {
     pub show_seconds: bool,
     pub show_date: bool,
     pub text_opacity: f32,
+    #[serde(default)]
+    pub theme: WidgetTheme,
 }
 
 impl WidgetConfig {
@@ -98,6 +107,7 @@ impl WidgetConfig {
             show_seconds: false,
             show_date: true,
             text_opacity: 0.96,
+            theme: WidgetTheme::Light,
         }
     }
 
@@ -113,6 +123,7 @@ impl WidgetConfig {
             show_seconds: false,
             show_date: true,
             text_opacity: 1.0,
+            theme: WidgetTheme::Light,
         }
     }
 
@@ -122,6 +133,17 @@ impl WidgetConfig {
         enabled: bool,
         x: i32,
         y: i32,
+    ) -> Self {
+        Self::new_default_for_kind_themed(id, kind, enabled, x, y, WidgetTheme::Light)
+    }
+
+    pub fn new_default_for_kind_themed(
+        id: &str,
+        kind: WidgetKind,
+        enabled: bool,
+        x: i32,
+        y: i32,
+        theme: WidgetTheme,
     ) -> Self {
         let (w, _) = kind.default_size();
         Self {
@@ -139,6 +161,7 @@ impl WidgetConfig {
             show_seconds: false,
             show_date: true,
             text_opacity: 1.0,
+            theme,
         }
     }
 
@@ -192,7 +215,7 @@ impl WidgetConfig {
     }
 
     pub fn format_day_num(&self) -> String {
-        chrono::Local::now().format("%-d").to_string()
+        chrono::Local::now().format("%d").to_string()
     }
 }
 
@@ -269,6 +292,15 @@ impl Default for PersistedState {
                 WidgetConfig::new_default_for_kind("week-strip-1", WidgetKind::WeekStrip, false, 380, 20),
                 WidgetConfig::new_default_for_kind("analog-clock-1", WidgetKind::AnalogClock, false, 560, 20),
                 WidgetConfig::new_default_for_kind("cal-split-1", WidgetKind::CalendarSplit, false, 380, 200),
+                // Minima Dark pack widgets
+                WidgetConfig::new_default_for_kind_themed("dark-clock-1", WidgetKind::DigitalClock, false, 820, 240, WidgetTheme::Dark),
+                WidgetConfig::new_default_for_kind_themed("dark-analog-1", WidgetKind::AnalogClock, false, 560, 200, WidgetTheme::Dark),
+                WidgetConfig::new_default_for_kind_themed("dark-date-1", WidgetKind::Date, false, 20, 20, WidgetTheme::Dark),
+                WidgetConfig::new_default_for_kind_themed("dark-month-1", WidgetKind::MonthCalendar, false, 200, 20, WidgetTheme::Dark),
+                WidgetConfig::new_default_for_kind_themed("dark-day-1", WidgetKind::DayProgress, false, 20, 200, WidgetTheme::Dark),
+                WidgetConfig::new_default_for_kind_themed("dark-year-1", WidgetKind::YearProgress, false, 200, 200, WidgetTheme::Dark),
+                WidgetConfig::new_default_for_kind_themed("dark-week-1", WidgetKind::WeekStrip, false, 380, 20, WidgetTheme::Dark),
+                WidgetConfig::new_default_for_kind_themed("dark-split-1", WidgetKind::CalendarSplit, false, 380, 200, WidgetTheme::Dark),
             ],
             widgets_visible: true,
             theme_mode: ThemeMode::System,
@@ -290,19 +322,27 @@ pub fn load_state() -> PersistedState {
         && let Ok(mut state) = serde_json::from_str::<PersistedState>(&raw)
     {
         let defaults = [
-            ("date-1", WidgetKind::Date, true, 20, 20),
-            ("month-cal-1", WidgetKind::MonthCalendar, false, 200, 20),
-            ("day-progress-1", WidgetKind::DayProgress, false, 20, 200),
-            ("year-progress-1", WidgetKind::YearProgress, false, 200, 200),
-            ("week-strip-1", WidgetKind::WeekStrip, false, 380, 20),
-            ("analog-clock-1", WidgetKind::AnalogClock, false, 560, 20),
-            ("cal-split-1", WidgetKind::CalendarSplit, false, 380, 200),
+            ("date-1", WidgetKind::Date, true, 20, 20, WidgetTheme::Light),
+            ("month-cal-1", WidgetKind::MonthCalendar, false, 200, 20, WidgetTheme::Light),
+            ("day-progress-1", WidgetKind::DayProgress, false, 20, 200, WidgetTheme::Light),
+            ("year-progress-1", WidgetKind::YearProgress, false, 200, 200, WidgetTheme::Light),
+            ("week-strip-1", WidgetKind::WeekStrip, false, 380, 20, WidgetTheme::Light),
+            ("analog-clock-1", WidgetKind::AnalogClock, false, 560, 20, WidgetTheme::Light),
+            ("cal-split-1", WidgetKind::CalendarSplit, false, 380, 200, WidgetTheme::Light),
+            ("dark-clock-1", WidgetKind::DigitalClock, false, 820, 240, WidgetTheme::Dark),
+            ("dark-analog-1", WidgetKind::AnalogClock, false, 560, 200, WidgetTheme::Dark),
+            ("dark-date-1", WidgetKind::Date, false, 20, 20, WidgetTheme::Dark),
+            ("dark-month-1", WidgetKind::MonthCalendar, false, 200, 20, WidgetTheme::Dark),
+            ("dark-day-1", WidgetKind::DayProgress, false, 20, 200, WidgetTheme::Dark),
+            ("dark-year-1", WidgetKind::YearProgress, false, 200, 200, WidgetTheme::Dark),
+            ("dark-week-1", WidgetKind::WeekStrip, false, 380, 20, WidgetTheme::Dark),
+            ("dark-split-1", WidgetKind::CalendarSplit, false, 380, 200, WidgetTheme::Dark),
         ];
-        for (id, kind, enabled, x, y) in defaults {
-            if !state.widgets.iter().any(|w| w.kind == kind) {
-                state
-                    .widgets
-                    .push(WidgetConfig::new_default_for_kind(id, kind, enabled, x, y));
+        for (id, kind, enabled, x, y, theme) in defaults {
+            if !state.widgets.iter().any(|w| w.id == id) {
+                state.widgets.push(WidgetConfig::new_default_for_kind_themed(
+                    id, kind, enabled, x, y, theme,
+                ));
             }
         }
         return state;

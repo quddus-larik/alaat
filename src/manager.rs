@@ -3,7 +3,7 @@ use gpui::{
 };
 
 use crate::state::{
-    AppRuntimeState, SidebarTab, ThemeMode, WidgetConfig, WidgetKind, clamp_to_canvas,
+    AppRuntimeState, SidebarTab, ThemeMode, WidgetConfig, WidgetKind, WidgetTheme, clamp_to_canvas,
     snap_to_canvas_grid,
 };
 use crate::win32;
@@ -164,25 +164,46 @@ struct WidgetPack {
     name: &'static str,
     author: &'static str,
     description: &'static str,
+    theme: WidgetTheme,
     kinds: &'static [WidgetKind],
 }
 
-const PACKS: &[WidgetPack] = &[WidgetPack {
-    id: "minima",
-    name: "Minima Pack",
-    author: "Alaat",
-    description: "Minimal clock, date, dot matrices, and live calendars.",
-    kinds: &[
-        WidgetKind::DigitalClock,
-        WidgetKind::AnalogClock,
-        WidgetKind::Date,
-        WidgetKind::DayProgress,
-        WidgetKind::YearProgress,
-        WidgetKind::MonthCalendar,
-        WidgetKind::WeekStrip,
-        WidgetKind::CalendarSplit,
-    ],
-}];
+const PACKS: &[WidgetPack] = &[
+    WidgetPack {
+        id: "minima",
+        name: "Minima Pack",
+        author: "Alaat",
+        description: "Minimal clock, date, dot matrices, and live calendars.",
+        theme: WidgetTheme::Light,
+        kinds: &[
+            WidgetKind::DigitalClock,
+            WidgetKind::AnalogClock,
+            WidgetKind::Date,
+            WidgetKind::DayProgress,
+            WidgetKind::YearProgress,
+            WidgetKind::MonthCalendar,
+            WidgetKind::WeekStrip,
+            WidgetKind::CalendarSplit,
+        ],
+    },
+    WidgetPack {
+        id: "minima-dark",
+        name: "Minima Dark",
+        author: "Alaat",
+        description: "Dark monochrome clock, date, dot matrices, and live calendars.",
+        theme: WidgetTheme::Dark,
+        kinds: &[
+            WidgetKind::DigitalClock,
+            WidgetKind::AnalogClock,
+            WidgetKind::Date,
+            WidgetKind::DayProgress,
+            WidgetKind::YearProgress,
+            WidgetKind::MonthCalendar,
+            WidgetKind::WeekStrip,
+            WidgetKind::CalendarSplit,
+        ],
+    },
+];
 
 pub struct ManagerView {
     hwnd_configured: bool,
@@ -222,12 +243,12 @@ impl ManagerView {
         }
     }
 
-    fn apply_pack(kinds: &'static [WidgetKind], cx: &mut App) {
+    fn apply_pack(kinds: &'static [WidgetKind], theme: WidgetTheme, cx: &mut App) {
         {
             let state = cx.global_mut::<AppRuntimeState>();
             let (cw, ch) = state.canvas_size;
             for w in &mut state.persisted.widgets {
-                if kinds.contains(&w.kind) {
+                if w.theme == theme && kinds.contains(&w.kind) {
                     w.enabled = true;
                     let (ww, wh) = w.logical_size();
                     let (cx_pos, cy_pos) =
@@ -360,8 +381,10 @@ impl ManagerView {
                     .border_1()
                     .border_color(rgb(t().border))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .flex()
@@ -517,6 +540,14 @@ impl ManagerView {
     }
 
     fn render_widget_preview(&self, cfg: &WidgetConfig) -> gpui::AnyElement {
+        let theme = cfg.theme;
+        let is_dark = theme == WidgetTheme::Dark;
+        let card_bg = if is_dark { 0x111113 } else { 0xffffff };
+        let fg_main = if is_dark { 0xfafafa } else { 0x0a0a0a };
+        let fg_muted = if is_dark { 0x71717a } else { 0x52525b };
+        let today_bg = if is_dark { 0xfafafa } else { 0x0a0a0a };
+        let today_fg = if is_dark { 0x0a0a0a } else { 0xffffff };
+
         match cfg.kind {
             WidgetKind::DigitalClock => div()
                 .w(px(96.0))
@@ -539,15 +570,17 @@ impl ManagerView {
             WidgetKind::AnalogClock => div()
                 .size(px(54.0))
                 .rounded(px(4.0))
-                .bg(rgb(0xf4f4f5))
-                .child(crate::desktop_canvas::render_analog_clock_canvas())
+                .bg(rgb(card_bg))
+                .border_1()
+                .border_color(hsla(0.0, 0.0, if is_dark { 1.0 } else { 0.0 }, 0.08))
+                .child(crate::desktop_canvas::render_analog_clock_canvas(theme))
                 .into_any_element(),
             WidgetKind::Date => div()
                 .size(px(54.0))
                 .rounded(px(4.0))
-                .bg(rgb(0x09090b))
+                .bg(rgb(card_bg))
                 .border_1()
-                .border_color(hsla(0.0, 0.0, 1.0, 0.08))
+                .border_color(hsla(0.0, 0.0, if is_dark { 1.0 } else { 0.0 }, 0.08))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -560,14 +593,14 @@ impl ManagerView {
                         .child(
                             div()
                                 .text_size(px(8.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xd4d4d8))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(fg_main))
                                 .child(cfg.format_weekday_short()),
                         )
                         .child(
                             div()
                                 .text_size(px(8.5))
-                                .text_color(rgb(t().text_tertiary))
+                                .text_color(rgb(fg_muted))
                                 .child(cfg.format_month_short()),
                         ),
                 )
@@ -575,8 +608,8 @@ impl ManagerView {
                     div()
                         .text_size(px(24.0))
                         .line_height(px(24.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(t().text_primary))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(fg_main))
                         .child(cfg.format_day_num()),
                 )
                 .into_any_element(),
@@ -584,7 +617,7 @@ impl ManagerView {
                 .size(px(54.0))
                 .p(px(6.0))
                 .rounded(px(4.0))
-                .bg(rgb(0xf4f4f5))
+                .bg(rgb(card_bg))
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
@@ -592,20 +625,20 @@ impl ManagerView {
                     div()
                         .text_size(px(7.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(t().accent_fg))
+                        .text_color(rgb(fg_main))
                         .child("Day"),
                 )
                 .child(
                     div()
                         .flex_1()
-                        .child(crate::desktop_canvas::render_dot_matrix(6, 4, 0.67)),
+                        .child(crate::desktop_canvas::render_dot_matrix(6, 4, 0.67, theme)),
                 )
                 .into_any_element(),
             WidgetKind::YearProgress => div()
                 .size(px(54.0))
                 .p(px(5.0))
                 .rounded(px(4.0))
-                .bg(rgb(0xf4f4f5))
+                .bg(rgb(card_bg))
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
@@ -613,20 +646,20 @@ impl ManagerView {
                     div()
                         .text_size(px(7.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(t().accent_fg))
+                        .text_color(rgb(fg_main))
                         .child("Year"),
                 )
                 .child(
                     div()
                         .flex_1()
-                        .child(crate::desktop_canvas::render_dot_matrix(10, 7, 0.31)),
+                        .child(crate::desktop_canvas::render_dot_matrix(10, 7, 0.31, theme)),
                 )
                 .into_any_element(),
             WidgetKind::MonthCalendar => div()
                 .size(px(54.0))
                 .p(px(5.0))
                 .rounded(px(4.0))
-                .bg(rgb(0xf4f4f5))
+                .bg(rgb(card_bg))
                 .flex()
                 .flex_col()
                 .justify_between()
@@ -634,20 +667,20 @@ impl ManagerView {
                     div()
                         .text_size(px(7.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(t().accent_fg))
+                        .text_color(rgb(fg_main))
                         .child(cfg.format_month_short()),
                 )
                 .child(
                     div()
                         .size(px(16.0))
                         .rounded(px(4.0))
-                        .bg(rgb(t().accent_fg))
+                        .bg(rgb(today_bg))
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(px(8.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(t().text_primary))
+                        .text_color(rgb(today_fg))
                         .child(cfg.format_day_num()),
                 )
                 .into_any_element(),
@@ -656,7 +689,7 @@ impl ManagerView {
                 .h(px(48.0))
                 .p(px(6.0))
                 .rounded(px(4.0))
-                .bg(rgb(0xf4f4f5))
+                .bg(rgb(card_bg))
                 .flex()
                 .flex_col()
                 .justify_between()
@@ -664,7 +697,7 @@ impl ManagerView {
                     div()
                         .text_size(px(7.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(t().accent_fg))
+                        .text_color(rgb(fg_main))
                         .child(cfg.format_month_short()),
                 )
                 .child(
@@ -672,23 +705,23 @@ impl ManagerView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(px(7.0)).text_color(rgb(0x52525b)).child("Mo"))
-                        .child(div().text_size(px(7.0)).text_color(rgb(0x52525b)).child("Tu"))
+                        .child(div().text_size(px(7.0)).text_color(rgb(fg_muted)).child("Mo"))
+                        .child(div().text_size(px(7.0)).text_color(rgb(fg_muted)).child("Tu"))
                         .child(
                             div()
                                 .size(px(14.0))
                                 .rounded(px(4.0))
-                                .bg(rgb(t().accent_fg))
+                                .bg(rgb(today_bg))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(7.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(t().text_primary))
+                                .text_color(rgb(today_fg))
                                 .child(cfg.format_day_num()),
                         )
-                        .child(div().text_size(px(7.0)).text_color(rgb(0x52525b)).child("Th"))
-                        .child(div().text_size(px(7.0)).text_color(rgb(0x52525b)).child("Fr")),
+                        .child(div().text_size(px(7.0)).text_color(rgb(fg_muted)).child("Th"))
+                        .child(div().text_size(px(7.0)).text_color(rgb(fg_muted)).child("Fr")),
                 )
                 .into_any_element(),
             WidgetKind::CalendarSplit => div()
@@ -696,7 +729,7 @@ impl ManagerView {
                 .h(px(48.0))
                 .p(px(6.0))
                 .rounded(px(4.0))
-                .bg(rgb(0xf4f4f5))
+                .bg(rgb(card_bg))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -707,7 +740,7 @@ impl ManagerView {
                         .child(
                             div()
                                 .text_size(px(7.0))
-                                .text_color(rgb(0x52525b))
+                                .text_color(rgb(fg_muted))
                                 .child(cfg.format_month_short()),
                         )
                         .child(
@@ -715,7 +748,7 @@ impl ManagerView {
                                 .text_size(px(18.0))
                                 .line_height(px(18.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(t().accent_fg))
+                                .text_color(rgb(fg_main))
                                 .child(cfg.format_day_num()),
                         ),
                 )
@@ -723,7 +756,7 @@ impl ManagerView {
                     div()
                         .text_size(px(6.5))
                         .line_height(px(8.5))
-                        .text_color(rgb(0x52525b))
+                        .text_color(rgb(fg_muted))
                         .child("M T W\n1 2 3\n4 5 6"),
                 )
                 .into_any_element(),
@@ -735,13 +768,14 @@ impl ManagerView {
         all_widgets: Vec<WidgetConfig>,
         widgets_visible: bool,
         in_use_count: usize,
+        cols: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         // If a pack is opened, show all individual widgets inside that pack.
         if let Some(pack_id) = self.open_pack {
             if let Some(pack) = PACKS.iter().find(|p| p.id == pack_id) {
                 return self
-                    .render_pack_detail(pack, all_widgets, cx)
+                    .render_pack_detail(pack, all_widgets, cols, cx)
                     .into_any_element();
             }
         }
@@ -751,7 +785,7 @@ impl ManagerView {
         for pack in PACKS {
             let pack_widgets: Vec<&WidgetConfig> = all_widgets
                 .iter()
-                .filter(|w| pack.kinds.contains(&w.kind))
+                .filter(|w| w.theme == pack.theme && pack.kinds.contains(&w.kind))
                 .collect();
             let active_in_pack = pack_widgets.iter().filter(|w| w.enabled).count();
             let total_in_pack = pack_widgets.len();
@@ -778,13 +812,14 @@ impl ManagerView {
 
             let pack_id = pack.id;
             let pack_kinds = pack.kinds;
+            let pack_theme = pack.theme;
             let author_initial = pack.author.chars().next().unwrap_or('A').to_string();
 
             // Vertical card matching the reference:
             // Top preview (1-3 pinned widgets) -> Name -> Count + Description -> By Author -> [Open] [Apply All]
             grid_row = grid_row.child(
                 div()
-                    .w(px(286.0))
+                    .flex_1().min_w(px(220.0)).max_w(px(380.0))
                     .p(px(16.0))
                     .rounded(px(4.0))
                     .bg(rgb(t().bg_card))
@@ -877,7 +912,7 @@ impl ManagerView {
                                     if all_active { "Applied" } else { "Apply All" },
                                     !all_active,
                                     cx.listener(move |_, _, _, cx| {
-                                        Self::apply_pack(pack_kinds, cx);
+                                        Self::apply_pack(pack_kinds, pack_theme, cx);
                                         cx.notify();
                                     }),
                                 )),
@@ -949,15 +984,16 @@ impl ManagerView {
         &self,
         pack: &'static WidgetPack,
         all_widgets: Vec<WidgetConfig>,
+        cols: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pack_widgets: Vec<WidgetConfig> = all_widgets
             .into_iter()
-            .filter(|w| pack.kinds.contains(&w.kind))
+            .filter(|w| w.theme == pack.theme && pack.kinds.contains(&w.kind))
             .collect();
 
         let mut grid = div().flex().flex_col().gap(px(16.0));
-        for chunk in pack_widgets.chunks(2) {
+        for chunk in pack_widgets.chunks(cols.max(1)) {
             let mut row = div().flex().items_stretch().gap(px(16.0));
             for cfg in chunk {
                 let wid = cfg.id.clone();
@@ -972,7 +1008,7 @@ impl ManagerView {
                 // Same vertical card anatomy as the Store pack cards
                 row = row.child(
                     div()
-                        .w(px(286.0))
+                        .flex_1().min_w(px(220.0)).max_w(px(380.0))
                         .p(px(18.0))
                         .rounded(px(4.0))
                         .bg(rgb(t().bg_card))
@@ -1078,10 +1114,14 @@ impl ManagerView {
                         ),
                 );
             }
+            for _ in chunk.len()..cols.max(1) {
+                row = row.child(div().flex_1());
+            }
             grid = grid.child(row);
         }
 
         let pack_kinds = pack.kinds;
+        let pack_theme = pack.theme;
 
         div()
             .flex()
@@ -1137,7 +1177,7 @@ impl ManagerView {
                         "Apply All",
                         true,
                         cx.listener(move |_, _, _, cx| {
-                            Self::apply_pack(pack_kinds, cx);
+                            Self::apply_pack(pack_kinds, pack_theme, cx);
                             cx.notify();
                         }),
                     )),
@@ -1149,6 +1189,7 @@ impl ManagerView {
         &self,
         active_widgets: Vec<WidgetConfig>,
         widgets_visible: bool,
+        cols: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         if active_widgets.is_empty() {
@@ -1240,7 +1281,7 @@ impl ManagerView {
         );
 
         let mut grid = div().flex().flex_col().gap(px(16.0));
-        for chunk in active_widgets.chunks(2) {
+        for chunk in active_widgets.chunks(cols.max(1)) {
             let mut row = div().flex().items_stretch().gap(px(16.0));
             for cfg in chunk {
                 let id_remove = cfg.id.clone();
@@ -1256,7 +1297,7 @@ impl ManagerView {
                 // Same vertical card anatomy as Store & Pack detail, with icon position buttons.
                 row = row.child(
                     div()
-                        .w(px(286.0))
+                        .flex_1().min_w(px(220.0)).max_w(px(380.0))
                         .p(px(18.0))
                         .rounded(px(4.0))
                         .bg(rgb(t().bg_card))
@@ -1424,10 +1465,26 @@ impl ManagerView {
                         ),
                 );
             }
+            for _ in chunk.len()..cols.max(1) {
+                row = row.child(div().flex_1());
+            }
             grid = grid.child(row);
         }
 
         list.child(grid).into_any_element()
+    }
+}
+
+fn responsive_cols(viewport_w: f32) -> usize {
+    let content_w = (viewport_w - 60.0 - 56.0).max(0.0);
+    if content_w >= 1220.0 {
+        4
+    } else if content_w >= 880.0 {
+        3
+    } else if content_w >= 540.0 {
+        2
+    } else {
+        1
     }
 }
 
@@ -1672,13 +1729,15 @@ impl Render for ManagerView {
         };
 
         let in_use_count = active_widgets.len();
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let cols = responsive_cols(viewport_w);
 
         let body = match active_tab {
             SidebarTab::Widgets => self
-                .render_store_tab(all_widgets, widgets_visible, in_use_count, cx)
+                .render_store_tab(all_widgets, widgets_visible, in_use_count, cols, cx)
                 .into_any_element(),
             SidebarTab::InUse => self
-                .render_owned_tab(active_widgets, widgets_visible, cx)
+                .render_owned_tab(active_widgets, widgets_visible, cols, cx)
                 .into_any_element(),
             SidebarTab::Settings => self
                 .render_settings_tab(widgets_visible, in_use_count, theme_mode, cx)

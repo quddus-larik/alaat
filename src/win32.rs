@@ -290,6 +290,24 @@ pub fn set_canvas_zorder(hwnd: HWND, on_top: bool) {
     }
 }
 
+/// Disables resizing and maximizing on a titled window (`WS_THICKFRAME | WS_MAXIMIZEBOX`).
+pub fn disable_window_resize(hwnd: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let remove = (WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0) as isize;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !remove);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// Shows and focuses the main manager window.
 pub fn show_manager_window(hwnd: HWND) {
     unsafe {

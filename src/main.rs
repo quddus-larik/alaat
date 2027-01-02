@@ -55,7 +55,7 @@ fn open_desktop_canvas(cx: &mut App) {
 }
 
 fn open_manager_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(860.0), px(560.0)), cx);
+    let bounds = Bounds::centered(None, size(px(1040.0), px(680.0)), cx);
     let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -66,11 +66,11 @@ fn open_manager_window(cx: &mut App) {
             focus: true,
             show: true,
             is_movable: true,
-            is_resizable: true,
+            is_resizable: false,
             is_minimizable: true,
             ..Default::default()
         },
-        |_, cx| cx.new(|_| ManagerView::new()),
+        |_, cx| cx.new(ManagerView::new),
     );
 
     cx.spawn(async move |cx| {

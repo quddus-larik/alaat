@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate, Timelike};
@@ -21,6 +22,8 @@ const ICON_MOVE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="
 
 const ICON_CLOSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="3.75" y1="3.75" x2="12.25" y2="12.25"/><line x1="12.25" y1="3.75" x2="3.75" y2="12.25"/></svg>"#;
 
+const ICON_MINUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3.25" y1="8" x2="12.75" y2="8"/></svg>"#;
+
 const ICON_CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.75 8.5 L6.25 12 L13.25 4.5"/></svg>"#;
 
 pub struct DesktopCanvasView {
@@ -38,8 +41,9 @@ pub struct DesktopCanvasView {
     /// Zero-allocation tick key `(year, month, day, hour, minute, second)`.
     tick_key: (i32, u32, u32, u32, u32, u32),
     data_runtime: alaat_engine::DataRuntime,
-    theme_cache: HashMap<String, alaat_engine::ThemePackage>,
+    theme_cache: HashMap<String, (Option<std::time::SystemTime>, alaat_engine::ThemePackage)>,
     resolved_cache: HashMap<String, (Instant, alaat_engine::ResolvedWidget)>,
+    loaded_font_paths: HashSet<PathBuf>,
 }
 
 impl DesktopCanvasView {
@@ -192,6 +196,7 @@ impl DesktopCanvasView {
             data_runtime: alaat_engine::DataRuntime::new(),
             theme_cache: HashMap::new(),
             resolved_cache: HashMap::new(),
+            loaded_font_paths: HashSet::new(),
         }
     }
 
@@ -711,7 +716,26 @@ fn render_week_strip_body(theme: WidgetTheme) -> impl IntoElement {
 }
 
 impl DesktopCanvasView {
-    fn render_custom_or_builtin(&mut self, cfg: &WidgetConfig) -> gpui::AnyElement {
+    /// Returns the live `(width, height)` for a widget (using the loaded theme's `ResolvedSize` for custom widgets).
+    fn effective_widget_size(&self, cfg: &WidgetConfig) -> (f32, f32) {
+        if cfg.kind == WidgetKind::Custom
+            && let (Some(tpath), Some(wid)) = (
+                cfg.custom_theme_path.as_deref(),
+                cfg.custom_widget_id.as_deref(),
+            )
+            && let Some((_, pkg)) = self.theme_cache.get(tpath)
+            && let Some(wp) = pkg.widgets.iter().find(|w| w.config.id == wid)
+        {
+            return (wp.config.size.width_px, wp.config.size.height_px);
+        }
+        cfg.logical_size()
+    }
+
+    fn render_custom_or_builtin(
+        &mut self,
+        cfg: &WidgetConfig,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
         if cfg.kind != WidgetKind::Custom {
             return render_widget_body(cfg).into_any_element();
         }
@@ -723,10 +747,40 @@ impl DesktopCanvasView {
             return render_custom_error(cfg, "Missing theme path or widget id");
         };
 
-        if !self.theme_cache.contains_key(theme_path) {
+        let cache_expired_for_mtime = self
+            .resolved_cache
+            .get(&cfg.id)
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1));
+
+        let needs_reload = match self.theme_cache.get(theme_path) {
+            None => true,
+            Some((cached_mtime, _)) if cache_expired_for_mtime => {
+                alaat_engine::theme_last_modified(theme_path) != *cached_mtime
+            }
+            Some(_) => false,
+        };
+
+        if needs_reload {
             match alaat_engine::load_theme(theme_path) {
                 Ok(pkg) => {
-                    self.theme_cache.insert(theme_path.to_string(), pkg);
+                    if !pkg.manifest.font_files.is_empty() {
+                        let mut font_blobs: Vec<std::borrow::Cow<'static, [u8]>> = Vec::new();
+                        for font_path in &pkg.manifest.font_files {
+                            if self.loaded_font_paths.insert(font_path.clone())
+                                && let Ok(bytes) = std::fs::read(font_path)
+                            {
+                                let leaked: &'static [u8] =
+                                    Box::leak(bytes.into_boxed_slice());
+                                font_blobs.push(std::borrow::Cow::Borrowed(leaked));
+                            }
+                        }
+                        if !font_blobs.is_empty() {
+                            let _ = cx.text_system().add_fonts(font_blobs);
+                        }
+                    }
+                    let mtime = alaat_engine::theme_last_modified(theme_path);
+                    self.theme_cache.insert(theme_path.to_string(), (mtime, pkg));
+                    self.resolved_cache.remove(&cfg.id);
                 }
                 Err(err) => {
                     return render_custom_error(cfg, &err.to_string());
@@ -734,7 +788,7 @@ impl DesktopCanvasView {
             }
         }
 
-        let Some(theme_pkg) = self.theme_cache.get(theme_path) else {
+        let Some((_, theme_pkg)) = self.theme_cache.get(theme_path) else {
             return render_custom_error(cfg, "Theme not loaded");
         };
 
@@ -799,7 +853,7 @@ fn render_custom_error(cfg: &WidgetConfig, message: &str) -> gpui::AnyElement {
         .into_any_element()
 }
 
-fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
+pub(crate) fn render_widget_body(cfg: &WidgetConfig) -> impl IntoElement {
     let theme = cfg.theme;
     let dark = theme == WidgetTheme::Dark;
     let card_bg = if dark { 0x111113 } else { 0xffffff };
@@ -1224,7 +1278,8 @@ impl Render for DesktopCanvasView {
 
         if visible {
             for cfg in widgets {
-                let (ww, wh) = cfg.logical_size();
+                let body = self.render_custom_or_builtin(&cfg, cx);
+                let (ww, wh) = self.effective_widget_size(&cfg);
                 let wid = cfg.id.clone();
                 let wid_down = cfg.id.clone();
                 let wid_pos = cfg.id.clone();
@@ -1257,8 +1312,6 @@ impl Render for DesktopCanvasView {
                         .h(px(wh))
                         .opacity(opacity)
                         .rounded(px(WIDGET_CORNER_RADIUS))
-                        .border_2()
-                        .border_color(border)
                         .cursor(if is_pos {
                             if is_dragging {
                                 CursorStyle::ClosedHand
@@ -1275,7 +1328,25 @@ impl Render for DesktopCanvasView {
                                 this.on_widget_mouse_down(wid_down.clone(), event, cx);
                             }),
                         )
-                        .child(self.render_custom_or_builtin(&cfg))
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded(px(WIDGET_CORNER_RADIUS))
+                                .overflow_hidden()
+                                .child(body),
+                        )
+                        .when(is_pos, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .rounded(px(WIDGET_CORNER_RADIUS))
+                                    .border_2()
+                                    .border_color(border),
+                            )
+                        })
                         // Top-left Position icon shown when widget is clicked (outside Position Mode).
                         .when(is_menu && !is_pos, |el| {
                             el.child(
@@ -1308,7 +1379,7 @@ impl Render for DesktopCanvasView {
                                     ),
                             )
                         })
-                        // Top-right Close/Remove icon shown on clicked widget OR on ALL widgets in Position Mode.
+                        // Top-right Minus/Remove icon shown on clicked widget OR on ALL widgets in Position Mode.
                         .when(is_menu || is_pos, |el| {
                             el.child(
                                 div()
@@ -1334,7 +1405,7 @@ impl Render for DesktopCanvasView {
                                     }))
                                     .child(
                                         svg()
-                                            .data(ICON_CLOSE_SVG)
+                                            .data(ICON_MINUS_SVG)
                                             .size(px(13.0))
                                             .text_color(rgb(0xffffff)),
                                     ),

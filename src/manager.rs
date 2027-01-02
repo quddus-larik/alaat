@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, Context, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, Render, SharedString,
-    Window, WindowAppearance, div, hsla, prelude::*, px, rgb, svg,
+    App, Bounds, Context, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, Render,
+    SharedString, Window, WindowAppearance, canvas, div, fill, hsla, point, prelude::*, px, rgb,
+    size, svg,
 };
 
 use crate::state::{
@@ -149,6 +150,14 @@ const ICON_SEARCH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width
 const ICON_CLOSE_SM_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><line x1="4.25" y1="4.25" x2="11.75" y2="11.75"/><line x1="11.75" y1="4.25" x2="4.25" y2="11.75"/></svg>"#;
 
 const ICON_FOLDER_PLUS_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 12.75 L4.25 12.75 C3.145 12.75 2.25 11.855 2.25 10.75 L2.25 5.25 C2.25 4.145 3.145 3.25 4.25 3.25 L5.33 3.25 C5.914 3.25 6.469 3.505 6.849 3.948 L7.151 4.302 C7.531 4.745 8.086 5 8.67 5 L12.5 5 C13.19 5 13.75 5.56 13.75 6.25 L13.75 7.5"/><line x1="11.75" y1="9.75" x2="11.75" y2="13.75"/><line x1="9.75" y1="11.75" x2="13.75" y2="11.75"/></svg>"#;
+
+const ICON_TRASH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 4.25 L4.105 11.907 C4.187 12.948 5.055 13.75 6.098 13.75 L9.902 13.75 C10.945 13.75 11.813 12.948 11.895 11.907 L12.5 4.25"/><line x1="2.25" y1="4.25" x2="13.75" y2="4.25"/><path d="M6 4.25 L6 3.25 C6 2.698 6.448 2.25 7 2.25 L9 2.25 C9.552 2.25 10 2.698 10 3.25 L10 4.25"/><line x1="6.75" y1="7" x2="6.75" y2="11"/><line x1="9.25" y1="7" x2="9.25" y2="11"/></svg>"#;
+
+const ICON_CHECK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2.75 8.5 L6.25 12 L13.25 4.5"/></svg>"#;
+
+const ICON_EYE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8 C3.4 5.2 5.6 3.75 8 3.75 C10.4 3.75 12.6 5.2 14 8 C12.6 10.8 10.4 12.25 8 12.25 C5.6 12.25 3.4 10.8 2 8 Z"/><circle cx="8" cy="8" r="2.25"/></svg>"#;
+
+const ICON_EYE_OFF_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.129 4.059 C6.731 3.854 7.358 3.75 8 3.75 C10.4 3.75 12.6 5.2 14 8 C13.547 8.906 13.011 9.67 12.411 10.29 M9.871 11.941 C9.269 12.146 8.642 12.25 8 12.25 C5.6 12.25 3.4 10.8 2 8 C2.453 7.094 2.989 6.33 3.589 5.71"/><path d="M8.22 10.239 A2.25 2.25 0 0 1 5.761 7.78 M7.78 5.761 A2.25 2.25 0 0 1 10.25 8 A2.25 2.25 0 0 1 10.239 8.22"/><line x1="2.75" y1="2.75" x2="13.25" y2="13.25"/></svg>"#;
 
 const ICON_POS_TL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(-90 8 8)"><line x1="3.5" y1="12.5" x2="12.5" y2="3.5"/><path d="M6 3.5 L12.5 3.5 L12.5 10"/></g></svg>"#;
 
@@ -409,20 +418,22 @@ impl ManagerView {
     ) -> gpui::AnyElement {
         let (ww, wh) = cfg.logical_size();
         if cfg.kind != WidgetKind::Custom {
-            let needs_dark_stage =
+            let is_transparent_bg =
                 cfg.kind == WidgetKind::DigitalClock && cfg.theme == WidgetTheme::Light;
             let inner = div()
+                .relative()
                 .w(px(ww))
                 .h(px(wh))
                 .rounded(px(WIDGET_CORNER_RADIUS))
                 .overflow_hidden()
-                .when(needs_dark_stage, |el| el.bg(rgb(0x18181b)))
+                .when(is_transparent_bg, |el| {
+                    el.child(render_transparency_checkerboard())
+                })
                 .child(crate::desktop_canvas::render_widget_body(cfg));
             return div()
                 .rounded(px(WIDGET_CORNER_RADIUS + 1.0))
-                .when(!needs_dark_stage, |el| {
-                    el.border_1().border_color(rgb(t().border))
-                })
+                .border_1()
+                .border_color(rgb(t().border))
                 .child(inner)
                 .into_any_element();
         }
@@ -453,23 +464,25 @@ impl ManagerView {
             Ok(resolved) => {
                 let rw = resolved.size.width_px;
                 let rh = resolved.size.height_px;
-                let transparent_root = resolved
+                let has_transparency = resolved
                     .root
                     .style
                     .background
-                    .is_none_or(|c| c.a == 0);
+                    .is_none_or(|c| c.a < 255);
                 let inner = div()
+                    .relative()
                     .w(px(rw))
                     .h(px(rh))
                     .rounded(px(WIDGET_CORNER_RADIUS))
                     .overflow_hidden()
-                    .when(transparent_root, |el| el.bg(rgb(0x18181b)))
+                    .when(has_transparency, |el| {
+                        el.child(render_transparency_checkerboard())
+                    })
                     .child(alaat_engine::gpui_renderer::render_widget(&resolved));
                 div()
                     .rounded(px(WIDGET_CORNER_RADIUS + 1.0))
-                    .when(!transparent_root, |el| {
-                        el.border_1().border_color(rgb(t().border))
-                    })
+                    .border_1()
+                    .border_color(rgb(t().border))
                     .child(inner)
                     .into_any_element()
             }
@@ -982,10 +995,11 @@ impl ManagerView {
                                             )),
                                     ),
                             )
-                            .child(action_button(
+                            .child(header_icon_button(
                                 SharedString::from(format!("apply-all-{}", pack.id)),
-                                if all_active { "All Active" } else { "Apply All" },
+                                ICON_CHECK_SVG,
                                 !all_active,
+                                false,
                                 cx.listener(move |_, _, _, cx| {
                                     Self::apply_pack(pack_kinds, pack_theme, cx);
                                     cx.notify();
@@ -1048,10 +1062,11 @@ impl ManagerView {
                                                 .text_color(rgb(t().text_primary))
                                                 .child(fallback_name),
                                         )
-                                        .child(action_button(
+                                        .child(header_icon_button(
                                             "remove-broken-pack",
-                                            "Remove Pack",
+                                            ICON_TRASH_SVG,
                                             false,
+                                            true,
                                             cx.listener(move |this, _, _, cx| {
                                                 let state = cx.global_mut::<AppRuntimeState>();
                                                 state
@@ -1218,10 +1233,11 @@ impl ManagerView {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(action_button(
+                                    .child(header_icon_button(
                                         SharedString::from(format!("remove-pack-{}", theme_id)),
-                                        "Remove Pack",
+                                        ICON_TRASH_SVG,
                                         false,
+                                        true,
                                         cx.listener(move |this, _, _, cx| {
                                             this.theme_cache.remove(&remove_path);
                                             let state = cx.global_mut::<AppRuntimeState>();
@@ -1234,10 +1250,11 @@ impl ManagerView {
                                             cx.notify();
                                         }),
                                     ))
-                                    .child(action_button(
+                                    .child(header_icon_button(
                                         SharedString::from(format!("apply-imp-{}", theme_id)),
-                                        if all_active { "All Active" } else { "Apply All" },
+                                        ICON_CHECK_SVG,
                                         !all_active,
+                                        false,
                                         cx.listener(move |_, _, _, cx| {
                                             Self::apply_imported_pack(&apply_path, cx);
                                             cx.notify();
@@ -1475,18 +1492,19 @@ impl ManagerView {
                                             active_widgets.len()
                                         )
                                     } else {
-                                        "Desktop canvas is hidden — click Show All to display.".to_string()
+                                        "Desktop canvas is hidden.".to_string()
                                     }),
                             ),
                     )
-                    .child(action_button(
+                    .child(header_icon_button(
                         "live-toggle-visibility",
                         if widgets_visible {
-                            "Hide All"
+                            ICON_EYE_OFF_SVG
                         } else {
-                            "Show All"
+                            ICON_EYE_SVG
                         },
                         !widgets_visible,
+                        false,
                         cx.listener(|_, _, _, cx| {
                             {
                                 let state = cx.global_mut::<AppRuntimeState>();
@@ -1676,9 +1694,10 @@ impl ManagerView {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(action_button(
+                                .child(header_icon_button(
                                     SharedString::from(format!("view-theme-{}", theme.id)),
-                                    "Open in Store",
+                                    ICON_STORE_SVG,
+                                    false,
                                     false,
                                     cx.listener(move |this, _, _, cx| {
                                         this.selected_pack =
@@ -1688,10 +1707,11 @@ impl ManagerView {
                                         cx.notify();
                                     }),
                                 ))
-                                .child(action_button(
+                                .child(header_icon_button(
                                     SharedString::from(format!("remove-theme-{}", theme.id)),
-                                    "Remove",
+                                    ICON_TRASH_SVG,
                                     false,
+                                    true,
                                     cx.listener(move |this, _, _, cx| {
                                         this.theme_cache.remove(&theme_path);
                                         let state = cx.global_mut::<AppRuntimeState>();
@@ -1851,14 +1871,15 @@ impl ManagerView {
                                     )),
                             ),
                     )
-                    .child(action_button(
+                    .child(header_icon_button(
                         "settings-toggle-canvas",
                         if widgets_visible {
-                            "Hide All"
+                            ICON_EYE_OFF_SVG
                         } else {
-                            "Show All"
+                            ICON_EYE_SVG
                         },
                         !widgets_visible,
+                        false,
                         cx.listener(|_, _, _, cx| {
                             {
                                 let state = cx.global_mut::<AppRuntimeState>();
@@ -1910,6 +1931,54 @@ impl ManagerView {
                     )),
             )
     }
+}
+
+/// Classic subtle PNG-style transparency checkerboard rendered behind transparent/translucent widgets in Store.
+fn render_transparency_checkerboard() -> impl IntoElement {
+    let is_dark = t().is_dark;
+    let (c_a, c_b) = if is_dark {
+        (rgb(0x151518), rgb(0x202024))
+    } else {
+        (rgb(0xc6c6cc), rgb(0xdadadf))
+    };
+
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let ox: f32 = bounds.origin.x.into();
+                    let oy: f32 = bounds.origin.y.into();
+                    let w: f32 = bounds.size.width.into();
+                    let h: f32 = bounds.size.height.into();
+                    window.paint_quad(fill(bounds, c_a));
+                    let cell = 12.0_f32;
+                    let cols = (w / cell).ceil() as i32;
+                    let rows = (h / cell).ceil() as i32;
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            if (r + c) % 2 == 1 {
+                                let x = ox + c as f32 * cell;
+                                let y = oy + r as f32 * cell;
+                                let cw = (ox + w - x).min(cell);
+                                let ch = (oy + h - y).min(cell);
+                                if cw > 0.0 && ch > 0.0 {
+                                    window.paint_quad(fill(
+                                        Bounds::new(point(px(x), px(y)), size(px(cw), px(ch))),
+                                        c_b,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
 }
 
 fn render_stage_error(w: f32, h: f32, msg: &str) -> gpui::AnyElement {
@@ -2181,6 +2250,45 @@ fn theme_mode_button(
                 .text_color(rgb(fg))
                 .child(label),
         )
+}
+
+fn header_icon_button(
+    id: impl Into<gpui::ElementId>,
+    icon_svg: &'static [u8],
+    primary: bool,
+    danger: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let fg = if primary {
+        t().accent_fg
+    } else if danger {
+        0xdc2626
+    } else {
+        t().text_secondary
+    };
+
+    div()
+        .id(id)
+        .size(px(32.0))
+        .rounded(px(4.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(if primary {
+            rgb(t().accent)
+        } else {
+            rgb(t().bg_surface)
+        })
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(if primary {
+                rgb(t().accent_hover)
+            } else {
+                rgb(t().bg_surface_hover)
+            })
+        })
+        .on_click(on_click)
+        .child(svg().data(icon_svg).size(px(15.0)).text_color(rgb(fg)))
 }
 
 fn icon_action_button(

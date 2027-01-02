@@ -4,6 +4,7 @@ use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXCLUDED_FROM_PEEK, DwmSetWindowAttribute};
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT,
     GWLP_WNDPROC, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, HWND_BOTTOM, HWND_TOP,
@@ -299,9 +300,18 @@ pub fn show_manager_window(hwnd: HWND) {
     }
 }
 
-/// Hides a window.
+/// Hides a window and trims unused working-set memory pages back to Windows.
 pub fn hide_window(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    trim_working_set();
+}
+
+/// Asks Windows to move unused memory pages out of the process working set.
+/// Great for tray-resident apps once startup/Manager UI work is idle.
+pub fn trim_working_set() {
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }

@@ -147,15 +147,13 @@ pub fn resolve_widget(
     widget: &WidgetPackage,
     data: &DataContext,
 ) -> Result<ResolvedWidget> {
-    let mut merged = data.clone();
-    for (k, v) in &theme.manifest.vars {
-        merged.set(format!("theme.{}", k), v.clone());
-    }
-    for (k, v) in &widget.config.vars {
-        merged.set(format!("var.{}", k), v.clone());
-    }
+    let scope = ScopedData {
+        data,
+        theme_vars: &theme.manifest.vars,
+        widget_vars: &widget.config.vars,
+    };
 
-    let root = resolve_node(&widget.layout, &widget, &merged, true)?;
+    let root = resolve_node(&widget.layout, widget, &scope, true)?;
     Ok(ResolvedWidget {
         id: widget.config.id.clone(),
         name: widget.config.name.clone(),
@@ -165,10 +163,95 @@ pub fn resolve_widget(
     })
 }
 
+struct ScopedData<'a> {
+    data: &'a DataContext,
+    theme_vars: &'a HashMap<String, String>,
+    widget_vars: &'a HashMap<String, String>,
+}
+
+impl<'a> ScopedData<'a> {
+    fn get(&self, key: &str) -> Option<&str> {
+        if let Some(k) = key.strip_prefix("var.") {
+            if let Some(v) = self.widget_vars.get(k) {
+                return Some(v.as_str());
+            }
+        }
+        if let Some(k) = key.strip_prefix("theme.") {
+            if let Some(v) = self.theme_vars.get(k) {
+                return Some(v.as_str());
+            }
+        }
+        self.data.get(key)
+    }
+
+    fn interpolate(&self, template: &str) -> String {
+        if !template.contains('{') {
+            return template.to_string();
+        }
+        let mut out = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some(start) = rest.find('{') {
+            out.push_str(&rest[..start]);
+            let after_start = &rest[start + 1..];
+            if let Some(end) = after_start.find('}') {
+                let key = after_start[..end].trim();
+                if let Some(val) = self.get(key) {
+                    out.push_str(val);
+                } else {
+                    out.push('{');
+                    out.push_str(key);
+                    out.push('}');
+                }
+                rest = &after_start[end + 1..];
+            } else {
+                out.push('{');
+                out.push_str(after_start);
+                rest = "";
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    fn eval_condition(&self, expr: &str) -> bool {
+        let expr = expr.trim();
+        if expr.is_empty() {
+            return false;
+        }
+        if let Some((lhs, rhs)) = split_logical(expr, "||") {
+            return self.eval_condition(lhs) || self.eval_condition(rhs);
+        }
+        if let Some((lhs, rhs)) = split_logical(expr, "&&") {
+            return self.eval_condition(lhs) && self.eval_condition(rhs);
+        }
+        if let Some(inner) = expr.strip_prefix('!') {
+            return !self.eval_condition(inner);
+        }
+        for op in ["==", "!=", ">=", "<=", ">", "<"] {
+            if let Some((lhs, rhs)) = expr.split_once(op) {
+                let l_val = self.resolve_atom(lhs.trim());
+                let r_val = self.resolve_atom(rhs.trim());
+                return compare(&l_val, &r_val, op);
+            }
+        }
+        is_truthy(self.resolve_atom(expr))
+    }
+
+    fn resolve_atom<'b>(&'b self, raw: &'b str) -> &'b str {
+        let trimmed = raw.trim();
+        if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+        {
+            return &trimmed[1..trimmed.len() - 1];
+        }
+        self.get(trimmed).unwrap_or(trimmed)
+    }
+}
+
 fn resolve_node(
     node: &KdlNode,
     widget: &WidgetPackage,
-    data: &DataContext,
+    data: &ScopedData<'_>,
     is_root: bool,
 ) -> Result<RenderNode> {
     let mut style = ResolvedStyle::default();
@@ -220,7 +303,7 @@ fn resolve_node(
 fn resolve_children(
     nodes: &[KdlNode],
     widget: &WidgetPackage,
-    data: &DataContext,
+    data: &ScopedData<'_>,
     is_root: bool,
     style: &mut ResolvedStyle,
     out: &mut Vec<RenderNode>,

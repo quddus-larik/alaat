@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate, Timelike};
 use gpui::{
@@ -35,9 +35,11 @@ pub struct DesktopCanvasView {
     visual_pos: HashMap<String, (f32, f32)>,
     /// Smooth fade-in opacity (`0.0 -> 1.0`) per widget ID.
     widget_opacity: HashMap<String, f32>,
-    tick_key: String,
+    /// Zero-allocation tick key `(year, month, day, hour, minute, second)`.
+    tick_key: (i32, u32, u32, u32, u32, u32),
     data_runtime: alaat_engine::DataRuntime,
     theme_cache: HashMap<String, alaat_engine::ThemePackage>,
+    resolved_cache: HashMap<String, (Instant, alaat_engine::ResolvedWidget)>,
 }
 
 impl DesktopCanvasView {
@@ -53,7 +55,7 @@ impl DesktopCanvasView {
             .iter()
             .any(|n| n.eq_ignore_ascii_case("Geist"));
 
-        // Adaptive cadence: 16ms while animating (fade-in or move), 250ms if seconds shown, 500ms idle.
+        // Adaptive cadence: 16ms while animating, 500ms if seconds/analog clock shown, 1000ms idle.
         cx.spawn(async move |this, cx| {
             let mut animating = true;
             let mut needs_seconds = false;
@@ -61,9 +63,9 @@ impl DesktopCanvasView {
                 let interval = if animating {
                     16
                 } else if needs_seconds {
-                    250
-                } else {
                     500
+                } else {
+                    1000
                 };
                 cx.background_executor()
                     .timer(Duration::from_millis(interval))
@@ -73,23 +75,28 @@ impl DesktopCanvasView {
                     .update(cx, |view, cx| {
                         let mut changed = false;
 
-                        let (visible, show_secs, targets) = {
+                        let (visible, show_secs, has_custom, targets) = {
                             let state = cx.global::<AppRuntimeState>();
                             let vis = state.persisted.widgets_visible;
                             let show_secs = vis
                                 && state.persisted.widgets.iter().any(|w| {
                                     w.enabled
                                         && ((w.kind == WidgetKind::DigitalClock && w.show_seconds)
-                                            || w.kind == WidgetKind::AnalogClock
-                                            || w.kind == WidgetKind::Custom)
+                                            || w.kind == WidgetKind::AnalogClock)
                                 });
+                            let has_custom = vis
+                                && state
+                                    .persisted
+                                    .widgets
+                                    .iter()
+                                    .any(|w| w.enabled && w.kind == WidgetKind::Custom);
                             let targets: Vec<(String, bool, f32, f32)> = state
                                 .persisted
                                 .widgets
                                 .iter()
                                 .map(|w| (w.id.clone(), w.enabled, w.x as f32, w.y as f32))
                                 .collect();
-                            (vis, show_secs, targets)
+                            (vis, show_secs, has_custom, targets)
                         };
                         needs_seconds = show_secs;
 
@@ -141,25 +148,17 @@ impl DesktopCanvasView {
 
                         if visible {
                             let now = Local::now();
-                            let key = if show_secs {
-                                format!(
-                                    "{}-{}-{}-{}-{}-{}",
+                            let key = if show_secs || has_custom {
+                                (
                                     now.year(),
                                     now.month(),
                                     now.day(),
                                     now.hour(),
                                     now.minute(),
-                                    now.second()
+                                    now.second(),
                                 )
                             } else {
-                                format!(
-                                    "{}-{}-{}-{}-{}",
-                                    now.year(),
-                                    now.month(),
-                                    now.day(),
-                                    now.hour(),
-                                    now.minute()
-                                )
+                                (now.year(), now.month(), now.day(), now.hour(), now.minute(), 0)
                             };
                             if key != view.tick_key {
                                 view.tick_key = key;
@@ -189,9 +188,10 @@ impl DesktopCanvasView {
             saved_positions: None,
             visual_pos: initial_pos,
             widget_opacity: HashMap::new(),
-            tick_key: String::new(),
+            tick_key: (0, 0, 0, 0, 0, 0),
             data_runtime: alaat_engine::DataRuntime::new(),
             theme_cache: HashMap::new(),
+            resolved_cache: HashMap::new(),
         }
     }
 
@@ -742,10 +742,29 @@ impl DesktopCanvasView {
             return render_custom_error(cfg, "Widget not found in theme folder");
         };
 
-        let data = self.data_runtime.collect(&widget_pkg.config, None);
-        match alaat_engine::resolve_widget(theme_pkg, widget_pkg, &data) {
-            Ok(resolved) => alaat_engine::gpui_renderer::render_widget(&resolved),
-            Err(err) => render_custom_error(cfg, &err.to_string()),
+        let refresh_interval = Duration::from_secs(widget_pkg.config.refresh_secs.max(1));
+        let cache_fresh = self
+            .resolved_cache
+            .get(&cfg.id)
+            .is_some_and(|(at, _)| at.elapsed() < refresh_interval);
+
+        if !cache_fresh {
+            let data = self.data_runtime.collect(&widget_pkg.config, None);
+            match alaat_engine::resolve_widget(theme_pkg, widget_pkg, &data) {
+                Ok(resolved) => {
+                    self.resolved_cache
+                        .insert(cfg.id.clone(), (Instant::now(), resolved));
+                }
+                Err(err) => {
+                    return render_custom_error(cfg, &err.to_string());
+                }
+            }
+        }
+
+        if let Some((_, resolved)) = self.resolved_cache.get(&cfg.id) {
+            alaat_engine::gpui_renderer::render_widget(resolved)
+        } else {
+            render_custom_error(cfg, "Widget failed to resolve")
         }
     }
 }

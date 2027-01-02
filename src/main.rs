@@ -100,70 +100,67 @@ fn main() {
         let visible_flag = tray.widgets_visible;
         cx.spawn(async move |cx| {
             let mut last_cursor = (-1, -1);
+            let mut visibility_tick: u8 = 0;
+            let mut initial_trimmed = false;
+            let mut ticks_since_start: u16 = 0;
             loop {
                 let is_visible = visible_flag.load(Ordering::Relaxed);
-                let interval_ms = if is_visible { 80 } else { 250 };
+                let interval_ms = if is_visible { 120 } else { 500 };
                 cx.background_executor()
                     .timer(Duration::from_millis(interval_ms))
                     .await;
 
-                // 1) Dynamic click-through: only hit-test when cursor moved (or menu/position active).
-                // 2) Initial on-top: only poll foreground HWND until first unfocus.
+                ticks_since_start = ticks_since_start.saturating_add(1);
+                if !initial_trimmed && ticks_since_start >= 16 {
+                    win32::trim_working_set();
+                    initial_trimmed = true;
+                }
+
                 let cursor_now = win32::get_cursor_pos();
                 let cursor_moved = cursor_now != last_cursor;
                 last_cursor = cursor_now;
 
-                let _ = cx.update(|cx| {
-                    let (canvas_hwnd, manager_hwnd, initial_top, saw_fore, positioning, menu_open, cursor_hit) = {
-                        let state = cx.global::<AppRuntimeState>();
-                        let positioning = state.positioning_widget_id.is_some();
-                        let menu_open = state.menu_widget_id.is_some();
-                        let hit = if cursor_moved || positioning || menu_open {
-                            Some(state.hit_test_widget_phys(cursor_now.0, cursor_now.1))
-                        } else {
-                            None
-                        };
-                        (
-                            state.canvas_hwnd(),
-                            state.manager_hwnd,
-                            state.initial_top_active,
-                            state.saw_alaat_foreground,
-                            positioning,
-                            menu_open,
-                            hit,
-                        )
-                    };
-                    let _ = menu_open;
+                // Only check Win+D visibility once every ~1.2s (10 × 120ms) instead of every tick.
+                visibility_tick = visibility_tick.wrapping_add(1);
+                let check_visibility = is_visible && (visibility_tick % 10 == 0);
 
-                    if let Some(chwnd) = canvas_hwnd {
-                        // Re-show desktop canvas if Win+D minimized or hid it.
-                        if is_visible {
-                            win32::ensure_canvas_visible(chwnd, positioning);
-                        }
-
-                        if let Some(hit) = cursor_hit {
-                            let want_click_through = !hit;
-                            let changed = {
-                                let state = cx.global_mut::<AppRuntimeState>();
-                                if state.is_click_through != want_click_through {
-                                    state.is_click_through = want_click_through;
-                                    true
-                                } else {
-                                    false
-                                }
+                // Skip locking/updating GPUI entirely when idle (mouse still + no visibility check).
+                if cursor_moved || check_visibility {
+                    let _ = cx.update(|cx| {
+                        let (canvas_hwnd, positioning, cursor_hit) = {
+                            let state = cx.global::<AppRuntimeState>();
+                            let positioning = state.positioning_widget_id.is_some();
+                            let hit = if cursor_moved || positioning {
+                                Some(state.hit_test_widget_phys(cursor_now.0, cursor_now.1))
+                            } else {
+                                None
                             };
-                            if changed {
-                                win32::set_click_through(chwnd, want_click_through);
+                            (state.canvas_hwnd(), positioning, hit)
+                        };
+
+                        if let Some(chwnd) = canvas_hwnd {
+                            if check_visibility {
+                                win32::ensure_canvas_visible(chwnd, positioning);
+                            }
+
+                            if let Some(hit) = cursor_hit {
+                                let want_click_through = !hit;
+                                let changed = {
+                                    let state = cx.global_mut::<AppRuntimeState>();
+                                    if state.is_click_through != want_click_through {
+                                        state.is_click_through = want_click_through;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if changed {
+                                    win32::set_click_through(chwnd, want_click_through);
+                                }
                             }
                         }
-
-                        // Always keep desktop canvas at HWND_BOTTOM (even behind Manager) unless in Position Mode.
-                        let _ = (initial_top, saw_fore, manager_hwnd);
-                        if !positioning {
-                            win32::set_canvas_zorder(chwnd, false);
-                        }
-                    }
-                });
+                    });
+                }
 
                 while let Ok(cmd) = tray_rx.try_recv() {
                     match cmd {

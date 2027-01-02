@@ -21,74 +21,118 @@ impl Color {
 
     pub fn parse(raw: &str) -> Result<Self> {
         let s = raw.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            return Err(invalid_color(raw));
+        }
+
         match s.as_str() {
-            "transparent" => return Ok(Self::rgba(0, 0, 0, 0)),
+            "transparent" | "none" => return Ok(Self::rgba(0, 0, 0, 0)),
             "black" => return Ok(Self::rgba(0, 0, 0, 255)),
             "white" => return Ok(Self::rgba(255, 255, 255, 255)),
             "red" => return Ok(Self::rgba(220, 38, 38, 255)),
             "green" => return Ok(Self::rgba(22, 163, 74, 255)),
             "blue" => return Ok(Self::rgba(37, 99, 235, 255)),
+            "yellow" => return Ok(Self::rgba(234, 179, 8, 255)),
+            "orange" => return Ok(Self::rgba(249, 115, 22, 255)),
+            "purple" => return Ok(Self::rgba(147, 51, 234, 255)),
+            "pink" => return Ok(Self::rgba(236, 72, 153, 255)),
+            "cyan" => return Ok(Self::rgba(6, 182, 212, 255)),
             "gray" | "grey" => return Ok(Self::rgba(115, 115, 115, 255)),
             _ => {}
         }
 
-        if let Some(hex) = s.strip_prefix('#') {
-            return match hex.len() {
-                3 => {
-                    let r = u8::from_str_radix(&hex[0..1], 16).ok().map(|v| v * 17);
-                    let g = u8::from_str_radix(&hex[1..2], 16).ok().map(|v| v * 17);
-                    let b = u8::from_str_radix(&hex[2..3], 16).ok().map(|v| v * 17);
-                    match (r, g, b) {
-                        (Some(r), Some(g), Some(b)) => Ok(Self::rgba(r, g, b, 255)),
-                        _ => Err(invalid_color(raw)),
-                    }
-                }
-                6 => {
-                    let r = u8::from_str_radix(&hex[0..2], 16).ok();
-                    let g = u8::from_str_radix(&hex[2..4], 16).ok();
-                    let b = u8::from_str_radix(&hex[4..6], 16).ok();
-                    match (r, g, b) {
-                        (Some(r), Some(g), Some(b)) => Ok(Self::rgba(r, g, b, 255)),
-                        _ => Err(invalid_color(raw)),
-                    }
-                }
-                8 => {
-                    let r = u8::from_str_radix(&hex[0..2], 16).ok();
-                    let g = u8::from_str_radix(&hex[2..4], 16).ok();
-                    let b = u8::from_str_radix(&hex[4..6], 16).ok();
-                    let a = u8::from_str_radix(&hex[6..8], 16).ok();
-                    match (r, g, b, a) {
-                        (Some(r), Some(g), Some(b), Some(a)) => Ok(Self::rgba(r, g, b, a)),
-                        _ => Err(invalid_color(raw)),
-                    }
-                }
-                _ => Err(invalid_color(raw)),
-            };
+        // Support `#...`, `0x...`, and bare hex codes (`RGB`, `RGBA`, `RRGGBB`, `RRGGBBAA`).
+        let hex_candidate = s
+            .strip_prefix('#')
+            .or_else(|| s.strip_prefix("0x"))
+            .unwrap_or(s.as_str());
+
+        if matches!(hex_candidate.len(), 3 | 4 | 6 | 8)
+            && hex_candidate.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return parse_hex_digits(hex_candidate).ok_or_else(|| invalid_color(raw));
         }
 
         if let Some(inner) = s.strip_prefix("rgba(").and_then(|v| v.strip_suffix(')')) {
-            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            let parts: Vec<&str> = inner
+                .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+                .filter(|p| !p.is_empty())
+                .collect();
             if parts.len() == 4 {
                 let r = parts[0].parse::<u8>().map_err(|_| invalid_color(raw))?;
                 let g = parts[1].parse::<u8>().map_err(|_| invalid_color(raw))?;
                 let b = parts[2].parse::<u8>().map_err(|_| invalid_color(raw))?;
-                let af = parts[3].parse::<f32>().map_err(|_| invalid_color(raw))?;
-                let a = (af.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let a = parse_alpha_component(parts[3]).ok_or_else(|| invalid_color(raw))?;
                 return Ok(Self::rgba(r, g, b, a));
             }
         }
 
         if let Some(inner) = s.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
-            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            let parts: Vec<&str> = inner
+                .split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace())
+                .filter(|p| !p.is_empty())
+                .collect();
             if parts.len() == 3 {
                 let r = parts[0].parse::<u8>().map_err(|_| invalid_color(raw))?;
                 let g = parts[1].parse::<u8>().map_err(|_| invalid_color(raw))?;
                 let b = parts[2].parse::<u8>().map_err(|_| invalid_color(raw))?;
                 return Ok(Self::rgba(r, g, b, 255));
+            } else if parts.len() == 4 {
+                let r = parts[0].parse::<u8>().map_err(|_| invalid_color(raw))?;
+                let g = parts[1].parse::<u8>().map_err(|_| invalid_color(raw))?;
+                let b = parts[2].parse::<u8>().map_err(|_| invalid_color(raw))?;
+                let a = parse_alpha_component(parts[3]).ok_or_else(|| invalid_color(raw))?;
+                return Ok(Self::rgba(r, g, b, a));
             }
         }
 
         Err(invalid_color(raw))
+    }
+}
+
+fn parse_hex_digits(hex: &str) -> Option<Color> {
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some(Color::rgba(r, g, b, 255))
+        }
+        4 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
+            Some(Color::rgba(r, g, b, a))
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(Color::rgba(r, g, b, 255))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(Color::rgba(r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+fn parse_alpha_component(raw: &str) -> Option<u8> {
+    if let Some(pct) = raw.strip_suffix('%') {
+        let p = pct.trim().parse::<f32>().ok()?;
+        Some(((p.clamp(0.0, 100.0) / 100.0) * 255.0).round() as u8)
+    } else {
+        let af = raw.parse::<f32>().ok()?;
+        if af > 1.0 {
+            Some(af.clamp(0.0, 255.0).round() as u8)
+        } else {
+            Some((af.clamp(0.0, 1.0) * 255.0).round() as u8)
+        }
     }
 }
 
@@ -349,7 +393,9 @@ impl ResolvedStyle {
             "background" | "background-color" | "bg" => {
                 self.background = Some(Color::parse(v)?);
             }
-            "color" => self.color = Some(Color::parse(v)?),
+            "color" | "text-color" | "fg" | "foreground" => {
+                self.color = Some(Color::parse(v)?);
+            }
             "border" => {
                 let parts: Vec<&str> = v.split_whitespace().collect();
                 for part in parts {
@@ -359,11 +405,14 @@ impl ResolvedStyle {
                         }
                         continue;
                     }
-                    if part.ends_with("px") || part.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    if let Some(num) = part.to_ascii_lowercase().strip_suffix("px")
+                        && let Ok(bw) = num.parse::<f32>()
                     {
-                        self.border_width = Some(parse_px(part, &k)?);
+                        self.border_width = Some(bw);
+                    } else if let Ok(c) = Color::parse(part) {
+                        self.border_color = Some(c);
                     } else {
-                        self.border_color = Some(Color::parse(part)?);
+                        self.border_width = Some(parse_px(part, &k)?);
                     }
                 }
             }
@@ -383,7 +432,9 @@ impl ResolvedStyle {
                     }
                 });
             }
-            "font-family" => self.font_family = Some(v.to_string()),
+            "font-family" | "font-file" | "font-src" | "font" => {
+                self.font_family = Some(v.to_string());
+            }
             "font-size" => self.font_size = Some(parse_px(v, &k)?),
             "font-weight" => {
                 self.font_weight = Some(match v.to_ascii_lowercase().as_str() {
@@ -401,7 +452,7 @@ impl ResolvedStyle {
                     })?,
                 });
             }
-            "line-height" => self.line_height = Some(parse_f32(v, &k)?),
+            "line-height" => self.line_height = Some(parse_px(v, &k)?),
             "text-align" => {
                 self.text_align = Some(match v.to_ascii_lowercase().as_str() {
                     "left" => TextAlign::Left,

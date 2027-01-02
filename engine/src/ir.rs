@@ -47,6 +47,11 @@ pub struct ThemeManifest {
     pub permissions: Permissions,
     pub vars: HashMap<String, String>,
     pub root_dir: PathBuf,
+    #[serde(default)]
+    pub font_files: Vec<PathBuf>,
+    /// Maps relative/normalized font file paths (and `[fonts]` aliases) to extracted OpenType family names.
+    #[serde(default)]
+    pub font_families: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 pub mod data;
 pub mod error;
 pub mod eval;
+pub mod font;
 pub mod gpui_renderer;
 pub mod grid;
 pub mod ini;
@@ -12,6 +13,7 @@ pub mod theme;
 pub use data::{DataRuntime, FetchClient};
 pub use error::{EngineError, Result};
 pub use eval::{DataContext, resolve_widget};
+pub use font::{extract_font_family_name, read_font_family_from_file};
 pub use grid::{BOX_DOTS, BOX_GAP_PX, BOX_PX, DOT_PX, Direction, GridSizeSpec, ResolvedSize};
 pub use ini::IniDocument;
 pub use ir::{
@@ -21,7 +23,7 @@ pub use ir::{
 pub use style::{
     AlignItems, Color, Edges, FlexDirection, JustifyContent, Overflow, ResolvedStyle, TextAlign,
 };
-pub use theme::{ThemePackage, WidgetPackage, load_theme};
+pub use theme::{ThemePackage, WidgetPackage, load_theme, theme_last_modified};
 
 #[cfg(test)]
 mod tests {
@@ -75,8 +77,22 @@ mod tests {
 
     #[test]
     fn ini_preserves_hex_colors() {
-        let doc = IniDocument::parse("[vars]\naccent = #0a0a0a ; comment\n").unwrap();
+        let doc = IniDocument::parse(
+            "[vars]\naccent = #0a0a0a ; comment\nprimary = #ff5500 # inline comment\n",
+        )
+        .unwrap();
         assert_eq!(doc.get("vars", "accent"), Some("#0a0a0a"));
+        assert_eq!(doc.get("vars", "primary"), Some("#ff5500"));
+    }
+
+    #[test]
+    fn parses_all_hex_color_formats() {
+        assert_eq!(Color::parse("#fff").unwrap(), Color::rgba(255, 255, 255, 255));
+        assert_eq!(Color::parse("#fff8").unwrap(), Color::rgba(255, 255, 255, 136));
+        assert_eq!(Color::parse("#3B82F6").unwrap(), Color::rgba(59, 130, 246, 255));
+        assert_eq!(Color::parse("#3B82F680").unwrap(), Color::rgba(59, 130, 246, 128));
+        assert_eq!(Color::parse("3B82F6").unwrap(), Color::rgba(59, 130, 246, 255));
+        assert_eq!(Color::parse("0x3B82F6").unwrap(), Color::rgba(59, 130, 246, 255));
     }
 
     #[test]

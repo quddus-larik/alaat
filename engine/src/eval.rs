@@ -151,6 +151,7 @@ pub fn resolve_widget(
         data,
         theme_vars: &theme.manifest.vars,
         widget_vars: &widget.config.vars,
+        font_families: &theme.manifest.font_families,
     };
 
     let root = resolve_node(&widget.layout, widget, &scope, true)?;
@@ -167,9 +168,26 @@ struct ScopedData<'a> {
     data: &'a DataContext,
     theme_vars: &'a HashMap<String, String>,
     widget_vars: &'a HashMap<String, String>,
+    font_families: &'a HashMap<String, String>,
 }
 
 impl<'a> ScopedData<'a> {
+    fn resolve_font_family(&self, raw: &str) -> String {
+        let key = raw.trim().replace('\\', "/").to_ascii_lowercase();
+        if let Some(fam) = self.font_families.get(&key) {
+            return fam.clone();
+        }
+        if let Some(fname) = std::path::Path::new(raw.trim())
+            .file_name()
+            .and_then(|n| n.to_str())
+        {
+            let fkey = fname.to_ascii_lowercase();
+            if let Some(fam) = self.font_families.get(&fkey) {
+                return fam.clone();
+            }
+        }
+        raw.trim().to_string()
+    }
     fn get(&self, key: &str) -> Option<&str> {
         if let Some(k) = key.strip_prefix("var.") {
             if let Some(v) = self.widget_vars.get(k) {
@@ -181,7 +199,16 @@ impl<'a> ScopedData<'a> {
                 return Some(v.as_str());
             }
         }
-        self.data.get(key)
+        if let Some(v) = self.data.get(key) {
+            return Some(v);
+        }
+        if let Some(v) = self.widget_vars.get(key) {
+            return Some(v.as_str());
+        }
+        if let Some(v) = self.theme_vars.get(key) {
+            return Some(v.as_str());
+        }
+        None
     }
 
     fn interpolate(&self, template: &str) -> String {
@@ -266,6 +293,9 @@ fn resolve_node(
         let interpolated = data.interpolate(v);
         style.apply_property(k, &interpolated, is_root)?;
     }
+    if let Some(raw_font) = style.font_family.take() {
+        style.font_family = Some(data.resolve_font_family(&raw_font));
+    }
 
     if is_root {
         style.width = Some(widget.config.size.width_px);
@@ -318,6 +348,9 @@ fn resolve_children(
                         for (k, v) in &child.props {
                             let interpolated = data.interpolate(v);
                             style.apply_property(k, &interpolated, is_root)?;
+                        }
+                        if let Some(raw_font) = style.font_family.take() {
+                            style.font_family = Some(data.resolve_font_family(&raw_font));
                         }
                     }
                 }

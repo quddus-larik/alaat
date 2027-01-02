@@ -86,11 +86,34 @@ fn strip_comment(line: &str) -> &str {
         return "";
     }
     let mut in_quotes = false;
+    let mut saw_eq = false;
+    let mut prev_ws = false;
+    let mut saw_val_char = false;
     for (i, ch) in line.char_indices() {
         match ch {
-            '"' => in_quotes = !in_quotes,
+            '"' => {
+                in_quotes = !in_quotes;
+                if saw_eq {
+                    saw_val_char = true;
+                }
+                prev_ws = false;
+            }
+            '=' if !in_quotes && !saw_eq => {
+                saw_eq = true;
+                prev_ws = false;
+            }
             ';' if !in_quotes => return &line[..i],
-            _ => {}
+            // Allow `#hex` right after `=`, while stripping trailing ` # inline comment` after a value.
+            '#' if !in_quotes && saw_eq && saw_val_char && prev_ws => return &line[..i],
+            c if c.is_whitespace() => {
+                prev_ws = true;
+            }
+            _ => {
+                if saw_eq {
+                    saw_val_char = true;
+                }
+                prev_ws = false;
+            }
         }
     }
     line
